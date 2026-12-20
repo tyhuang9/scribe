@@ -37,7 +37,7 @@ function Assert-ProfileRejected([object[]]$Candidates, [string]$Label) {
     try { Resolve-PinnedMsvcPayloadProfile $PSScriptRoot $Candidates | Out-Null } catch { $rejected = $true }
     Assert-ProfileTest $rejected "MSVC matcher accepted $Label."
 }
-foreach ($required in @('msvc-14.44.35227-local', 'msvc-14.44.35228-hosted', 'msvc-14.44.35229-hosted')) {
+foreach ($required in @('msvc-14.44.35227-local', 'msvc-14.44.35228-hosted', 'msvc-14.44.35229-hosted', 'msvc-14.44.35230-hosted')) {
     Assert-ProfileTest (@($profiles | Where-Object profile_id -CEQ $required).Count -eq 1) "Missing or duplicate reviewed profile: $required."
 }
 foreach ($profile in $profiles) {
@@ -67,5 +67,5 @@ Assert-ProfileRejected @($profiles[0], $ambiguous) 'ambiguous matching payloads'
 $malformed = Copy-ProfileValue $profiles[0]
 $malformed.tools.PSObject.Properties.Remove('nmake')
 Assert-ProfileRejected @($malformed) 'missing required tool'
-Assert-ProfileTest ($script:ProfileTestCount -ge 71) 'Expected MSVC profile tests were not discovered.'
+Assert-ProfileTest ($script:ProfileTestCount -ge 109) 'Expected MSVC profile tests were not discovered.'
 Write-Output "Windows MSVC payload profile tests passed ($script:ProfileTestCount cases; offline, no compiler execution)."
