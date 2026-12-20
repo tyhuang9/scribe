@@ -5,7 +5,6 @@
 //! admission-policy, evaluator, signature, memory-floor, thermal, or
 //! background-load claim.
 
-use std::io::Seek;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -20,8 +19,8 @@ use super::telemetry::{ProcessAffinityObservation, SamplingSession, observe_proc
 use super::{
     CampaignPower, CommandOptions, InputReport, MemoryAvailabilityReport, ProviderMemoryReport,
     UnavailableField, UnavailableReport, VideoMemoryReport, WorkerObservationMeasurements,
-    build_worker_report, hex, publish_atomic_new, require_retained_digest,
-    validate_handshake_capture, verify_input,
+    build_worker_report, hex, publish_atomic_new, validate_handshake_capture,
+    verify_capture_inputs,
 };
 use crate::backend_policy::PowerSource;
 use crate::model_catalog::ArtifactFormat;
@@ -1004,20 +1003,7 @@ pub(super) fn run(
             .as_ref()
             .map(|guard| guard as &dyn SchemeGuard),
     };
-    let mut model = verify_input(
-        &options.model,
-        &options.model_sha256,
-        super::MAX_MODEL_BYTES,
-        "model",
-    )?;
-    let mut wav = verify_input(
-        &options.wav,
-        &options.wav_sha256,
-        super::MAX_WAV_BYTES,
-        "WAV",
-    )?;
-    require_retained_digest(&mut model)?;
-    require_retained_digest(&mut wav)?;
+    let (model, mut wav) = verify_capture_inputs(&options)?;
     let artifact = RuntimeArtifact::Gguf(RuntimeModel {
         id: ModelId::new("windows-gpu-capture-campaign"),
         path: model.path.clone(),
@@ -1074,12 +1060,7 @@ pub(super) fn run(
 
     // Preflight support has succeeded for both exact workers before the WAV is
     // decoded or any model-bearing command is sent.
-    let audio = match wav
-        .file
-        .rewind()
-        .map_err(anyhow::Error::new)
-        .and_then(|()| PreparedAudio::from_wav_reader(&mut wav.file))
-    {
+    let audio = match PreparedAudio::from_wav_reader(&mut wav.file) {
         Ok(audio) => audio,
         Err(_) => {
             builder.fail(FailureDescriptor::global(

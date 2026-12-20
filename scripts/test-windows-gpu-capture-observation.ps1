@@ -469,7 +469,8 @@ try {
     Invoke-CaptureCargo @('clippy', '--locked', '--offline', '--all-targets', '--features', 'ui-harness', '--', '-D', 'warnings')
     Invoke-CaptureCargo @('clippy', '--locked', '--offline', '--all-targets', '--features', "ui-harness,$feature", '--', '-D', 'warnings')
 
-    foreach ($filter in @('windows_gpu_capture::tests', 'windows_gpu_capture::affinity::tests',
+    foreach ($filter in @('benchmark::inputs::tests', 'windows_gpu_capture::tests',
+            'windows_gpu_capture::affinity::tests',
             'windows_gpu_capture::power_plan::tests',
             'onnx_worker::windows_capture_launch::tests',
             'onnx_worker::windows_supervision_fault_tests::native_startup_crash_retires_child',

@@ -338,6 +338,14 @@ lowercase SHA-256, and the backend `cuda` or `vulkan`. The worker paths are not
 caller inputs: CPU resolution remains digest-anchored and GPU discovery remains
 signature-verified.
 
+Single-pair and campaign captures verify both file digests and retained
+lengths, then check the WAV header before worker startup or provider discovery.
+They share the application benchmark's limits of 256 MiB encoded, 1–8 channels,
+8–192 kHz, 32 million source samples across channels and 600 seconds of audio.
+The declared sample data must fit in the retained file. An input that fails
+these checks produces no report. Full decoding uses the same open file after
+both workers negotiate observation support.
+
 For a controlled diagnostic run, the wrapper and collector also accept one
 complete frozen identity set. The eleven values are
 `--cpu-worker-build-id`, `--cpu-worker-sha256`, `--cpu-worker-protocol`,
@@ -763,8 +771,9 @@ pwsh -NoProfile -File .\scripts\test-windows-gpu-capture-observation.ps1
 ```
 
 It uses locked, offline Cargo commands: formatting, ordinary desktop, collector
-and independent CPU-worker production checks, strict lint, positive test
-discovery and fifteen test groups: collector, capture-owned job affinity,
+and independent CPU-worker production checks, strict lint and positive test
+discovery. Coverage includes shared benchmark input bounds, collector
+preflight in both modes, capture-owned job affinity,
 sampled base power-scheme guard,
 native capture launch,
 native telemetry, paired campaigns,

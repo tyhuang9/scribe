@@ -28,6 +28,7 @@ function Get-LoopFilterLiterals([Management.Automation.Language.ForEachStatement
     }, $true) | ForEach-Object Value)
 }
 $expectedCaptureFilters = @(
+    'benchmark::inputs::tests',
     'windows_gpu_capture::tests',
     'windows_gpu_capture::affinity::tests',
     'windows_gpu_capture::power_plan::tests',
