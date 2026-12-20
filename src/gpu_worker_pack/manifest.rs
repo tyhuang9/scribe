@@ -1236,28 +1236,84 @@ fn verify_payload(
     pinned: Option<&PinnedPackRoot>,
     inventory: &[PayloadEntry],
 ) -> Result<Vec<File>, PackVerificationError> {
-    let mut retained = Vec::with_capacity(inventory.len());
-    for entry in inventory {
-        let path = root.join(&entry.path);
-        let mut file = match pinned {
-            Some(lease) => lease.open_regular(Path::new(&entry.path))?,
-            None => open_regular_no_follow(&path)?,
-        };
-        let metadata = file.metadata().map_err(PackVerificationError::Io)?;
-        if metadata.len() != entry.size_bytes {
-            return Err(PackVerificationError::SizeMismatch(entry.path.clone()));
-        }
-        reject_hardlink(&file, &metadata, &path)?;
-        #[cfg(test)]
-        run_pack_read_hook(&path);
-        if hash_exact_length(&mut file, entry.size_bytes, &entry.path)? != entry.sha256 {
-            return Err(PackVerificationError::PayloadDigestMismatch(
-                entry.path.clone(),
-            ));
-        }
-        retained.push(file);
+    let verify = |entry: &PayloadEntry| verify_payload_entry(root, pinned, entry);
+    #[cfg(windows)]
+    if pinned.is_some()
+        && let Some(index) = large_payload_index(inventory)
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+    {
+        return verify_with_payload_helper(inventory, index, verify);
     }
-    Ok(retained)
+    inventory.iter().map(verify).collect()
+}
+
+fn verify_payload_entry(
+    root: &Path,
+    pinned: Option<&PinnedPackRoot>,
+    entry: &PayloadEntry,
+) -> Result<File, PackVerificationError> {
+    let path = root.join(&entry.path);
+    let mut file = match pinned {
+        Some(lease) => lease.open_regular(Path::new(&entry.path))?,
+        None => open_regular_no_follow(&path)?,
+    };
+    let metadata = file.metadata().map_err(PackVerificationError::Io)?;
+    if metadata.len() != entry.size_bytes {
+        return Err(PackVerificationError::SizeMismatch(entry.path.clone()));
+    }
+    reject_hardlink(&file, &metadata, &path)?;
+    #[cfg(test)]
+    run_pack_read_hook(&path);
+    if hash_exact_length(&mut file, entry.size_bytes, &entry.path)? != entry.sha256 {
+        return Err(PackVerificationError::PayloadDigestMismatch(
+            entry.path.clone(),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn large_payload_index(inventory: &[PayloadEntry]) -> Option<usize> {
+    // Only overlap substantial independent reads. A typical Vulkan pack
+    // has one large executable, while CUDA also ships large runtime DLLs.
+    const LARGE: u64 = 64 * 1024 * 1024;
+    let large = inventory
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.size_bytes >= LARGE);
+    large.clone().nth(1)?;
+    large
+        .max_by_key(|(_, entry)| entry.size_bytes)
+        .map(|(index, _)| index)
+}
+
+#[cfg(windows)]
+fn verify_with_payload_helper(
+    inventory: &[PayloadEntry],
+    index: usize,
+    verify: impl Fn(&PayloadEntry) -> Result<File, PackVerificationError> + Sync,
+) -> Result<Vec<File>, PackVerificationError> {
+    // Never detach verification or cache a successful digest. Both paths
+    // use the same no-follow opens, exact-length checks and retained handles.
+    std::thread::scope(|scope| {
+        let helper = std::thread::Builder::new()
+            .name("scribe-pack-verify".into())
+            .spawn_scoped(scope, || verify(&inventory[index]));
+        let Ok(helper) = helper else {
+            return inventory.iter().map(&verify).collect();
+        };
+        let remaining = inventory[..index]
+            .iter()
+            .chain(&inventory[index + 1..])
+            .map(&verify)
+            .collect::<Result<Vec<_>, _>>();
+        let largest = helper
+            .join()
+            .map_err(|_| io::Error::other("worker-pack verification thread failed"))?;
+        let mut retained = remaining?;
+        retained.insert(index, largest?);
+        Ok(retained)
+    })
 }
 
 fn read_bounded_regular_from(
@@ -2328,6 +2384,114 @@ mod tests {
 
     struct EndlessReader {
         consumed: usize,
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_payload_helper_requires_two_large_entries_and_selects_the_largest() {
+        let mib = 1024 * 1024;
+        let mut entries = vec![base_manifest().payload.remove(0); 4];
+        assert_eq!(large_payload_index(&entries), None);
+        entries[2].size_bytes = 640 * mib;
+        entries[0].size_bytes = 64 * mib - 1;
+        assert_eq!(large_payload_index(&entries), None);
+        entries[0].size_bytes += 1;
+        assert_eq!(large_payload_index(&entries), Some(2));
+        entries[3].size_bytes = 700 * mib;
+        assert_eq!(large_payload_index(&entries), Some(3));
+        entries[0].size_bytes = 800 * mib;
+        assert_eq!(large_payload_index(&entries), Some(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_payload_helper_preserves_pinned_files_order_and_rejects_either_failure() {
+        let fixture = OwnedWindowsFixture::new("parallel-payload");
+        let manifest = base_manifest();
+        let root = fixture
+            .0
+            .join(manifest.pack_id.as_str())
+            .join(manifest.pack_version.as_str())
+            .join(&manifest.pack_digest);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let pinned = PinnedPackRoot::open(
+            &fixture.0.canonicalize().unwrap(),
+            [&manifest.pack_id, &manifest.pack_version],
+            &manifest.pack_digest,
+        )
+        .unwrap();
+        let payload = [
+            ("a.dll", "one"),
+            ("b.dll", "largest"),
+            ("worker.exe", "four"),
+        ]
+        .map(|(name, contents)| {
+            let path = format!("bin/{name}");
+            create_new_windows_file(&root.join(&path), contents.as_bytes());
+            PayloadEntry {
+                path,
+                size_bytes: contents.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(contents.as_bytes())),
+            }
+        });
+        let verify = |entry: &PayloadEntry| verify_payload_entry(&root, Some(&pinned), entry);
+        for index in 0..payload.len() {
+            let handles = verify_with_payload_helper(&payload, index, verify).unwrap();
+            assert_eq!(handles.len(), payload.len());
+            for (handle, entry) in handles.iter().zip(&payload) {
+                assert_eq!(handle.metadata().unwrap().len(), entry.size_bytes);
+                assert!(
+                    OpenOptions::new()
+                        .write(true)
+                        .open(root.join(&entry.path))
+                        .is_err()
+                );
+            }
+        }
+
+        for entry in &payload {
+            let path = root.join(&entry.path);
+            let original = fs::read(&path).unwrap();
+            fs::write(&path, vec![0; original.len()]).unwrap();
+            assert!(matches!(
+                verify_with_payload_helper(&payload, 1, verify),
+                Err(PackVerificationError::PayloadDigestMismatch(name)) if name == entry.path
+            ));
+            fs::write(&path, &original).unwrap();
+            let alias = root.join("alias");
+            fs::hard_link(&path, &alias).unwrap();
+            assert!(matches!(
+                verify_with_payload_helper(&payload, 1, verify),
+                Err(PackVerificationError::Hardlink(_))
+            ));
+            fs::remove_file(alias).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_payload_helper_joins_on_caller_failure_and_rejects_a_panic() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut entries = vec![base_manifest().payload.remove(0); 2];
+        entries[0].path = "caller".to_owned();
+        let finished = AtomicBool::new(false);
+        let result = verify_with_payload_helper(&entries, 1, |entry| {
+            if entry.path != "caller" {
+                finished.store(true, Ordering::SeqCst);
+            }
+            Err(PackVerificationError::SizeMismatch(entry.path.clone()))
+        });
+        assert!(
+            matches!(result, Err(PackVerificationError::SizeMismatch(path)) if path == "caller")
+        );
+        assert!(finished.load(Ordering::SeqCst));
+
+        let result = verify_with_payload_helper(&entries, 1, |entry| {
+            assert_eq!(entry.path, "caller", "simulated verifier panic");
+            Err(PackVerificationError::TreeMismatch)
+        });
+        assert!(matches!(result, Err(PackVerificationError::Io(_))));
     }
 
     impl Read for EndlessReader {

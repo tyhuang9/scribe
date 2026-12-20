@@ -277,6 +277,15 @@ name with `fstatat(AT_SYMLINK_NOFOLLOW)`; neither treats `/proc/self/fd` or
 Directory identities are checked again before the lease is returned and before
 launch handoff; unsupported platforms fail closed.
 
+For a pinned Windows pack with at least two payload files of 64 MiB or
+more, verification can check the largest file on one scoped helper thread
+while the caller checks the others. It uses the serial path if parallelism
+is unavailable or the helper cannot start. Each file still goes through the
+same open, link, size and digest checks on every verification. The caller
+joins the helper even on failure and retains the handles in inventory order
+only after both checks succeed. A failed check or helper panic rejects the
+pack. No digest result is reused between launches.
+
 ## Frozen Windows worker session compatibility
 
 Windows x64 has a compile-time-only, versioned compatibility boundary for a
