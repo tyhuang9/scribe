@@ -53,6 +53,7 @@ $expectedCaptureFilters = @(
     'gpu_auto_qualification::tests::model_evidence_requires_the_current_platform_and_exact_digest',
     'onnx_worker::tests::auto_without_model_evidence_retains_the_warm_cpu_worker',
     'onnx_worker::tests::auto_selected_worker_memory_is_checked_before_model_audio_and_health',
+    'onnx_worker::tests::auto_selected_worker_rechecks_power_after_hello_before_dispatch',
     'onnx_worker::tests::auto_selected_worker_memory_accepts_the_floor_only_for_the_bound_generation',
     'onnx_worker::tests::auto_selected_worker_memory_rejects_cancelled_or_invalid_audio_before_launch',
     'gpu_auto_qualification::tests::pack_power_gate_requires_an_exact_battery_eligible_entry',

@@ -9462,6 +9462,7 @@ impl InferenceWorkerRoute {
     fn dispatch<T>(
         &self,
         requested: AccelerationPreference,
+        observe_power: impl FnOnce() -> PowerSource,
         operation: impl FnOnce(Option<u64>) -> Result<T, RuntimeError>,
     ) -> Result<RouteDispatch<T>, RuntimeError> {
         if requested != AccelerationPreference::Auto || !self.provider.is_gpu() {
@@ -9503,13 +9504,21 @@ impl InferenceWorkerRoute {
                 "Auto GPU worker differs from the qualified device".to_owned(),
             ));
         }
-        if target.memory_available_bytes < minimum {
-            return Ok(RouteDispatch::Skipped(Box::new(SkippedBackend {
-                target,
-                reason: BackendSkipReason::InsufficientAvailableMemory,
-            })));
-        }
-        operation(Some(context.generation)).map(RouteDispatch::Completed)
+        // Retiring a previous worker and initializing the driver can outlast
+        // the AC observation made before launch. This is the last admission
+        // point before the operation owns the generation.
+        let power = observe_power();
+        let reason = if !auto_route_is_power_eligible(self, power) {
+            auto_power_skip_reason(power)
+        } else if target.memory_available_bytes < minimum {
+            BackendSkipReason::InsufficientAvailableMemory
+        } else {
+            return operation(Some(context.generation)).map(RouteDispatch::Completed);
+        };
+        Ok(RouteDispatch::Skipped(Box::new(SkippedBackend {
+            target,
+            reason,
+        })))
     }
 }
 
@@ -11119,19 +11128,16 @@ fn auto_power_skip_reason(power_source: PowerSource) -> BackendSkipReason {
     }
 }
 
-fn auto_pre_execution_power_source(selection_power_source: Option<PowerSource>) -> PowerSource {
+fn refresh_auto_power_source(execution_power_source: &mut Option<PowerSource>) -> PowerSource {
     // Tests provide the selection observation as a deterministic fact seam.
     // Production always obtains a fresh operating-system fact directly before
     // a discrete/unclassified Auto GPU can execute.
     #[cfg(test)]
-    {
-        selection_power_source.unwrap_or_else(PowerSource::current)
-    }
+    let power = execution_power_source.unwrap_or_else(PowerSource::current);
     #[cfg(not(test))]
-    {
-        let _ = selection_power_source;
-        PowerSource::current()
-    }
+    let power = PowerSource::current();
+    *execution_power_source = Some(power);
+    power
 }
 
 fn reserve_auto_cpu_fallback(
@@ -11723,12 +11729,16 @@ impl InferenceWorkerRegistry {
         Ok(())
     }
 
-    fn retire_memory_denied_route(
+    fn retire_skipped_route(
         &self,
         route: &InferenceWorkerRoute,
         plan: &InferenceWorkerRoutePlan,
+        reason: BackendSkipReason,
     ) -> Result<(), RuntimeError> {
         self.retire_failed_route(route)?;
+        if reason != BackendSkipReason::InsufficientAvailableMemory {
+            return Ok(());
+        }
         // A later GPU winner clears this short denial when it becomes the
         // warm owner. If CPU wins, avoid rediscovering the same low-memory
         // device on every request. Never write a health failure for pressure.
@@ -12501,7 +12511,7 @@ impl InferenceWorkerRegistry {
                 continue;
             }
             if preference == AccelerationPreference::Auto && route.provider.is_gpu() {
-                let power_source = auto_pre_execution_power_source(plan.selection_power_source);
+                let power_source = refresh_auto_power_source(&mut execution_power_source);
                 if !auto_route_is_power_eligible(route, power_source) {
                     if let Some(target) = route.target.clone() {
                         execution_skipped_targets.push(SkippedBackend {
@@ -12509,10 +12519,8 @@ impl InferenceWorkerRegistry {
                             reason: auto_power_skip_reason(power_source),
                         });
                     }
-                    execution_power_source = Some(power_source);
                     continue;
                 }
-                execution_power_source = Some(power_source);
             }
             attempted = true;
             match self.prepare_route(route) {
@@ -12533,15 +12541,19 @@ impl InferenceWorkerRegistry {
                 }
                 Err(RoutePreparationError::Fatal(error)) => return Err(error.into()),
             }
-            match route.dispatch(preference, |generation| {
-                route.supervisor.load_on_generation(
-                    artifact.clone(),
-                    Self::worker_preference_for_route(route, preference),
-                    generation,
-                )
-            }) {
+            match route.dispatch(
+                preference,
+                || refresh_auto_power_source(&mut execution_power_source),
+                |generation| {
+                    route.supervisor.load_on_generation(
+                        artifact.clone(),
+                        Self::worker_preference_for_route(route, preference),
+                        generation,
+                    )
+                },
+            ) {
                 Ok(RouteDispatch::Skipped(skipped)) => {
-                    self.retire_memory_denied_route(route, &plan)?;
+                    self.retire_skipped_route(route, &plan, skipped.reason)?;
                     execution_skipped_targets.push(*skipped);
                     continue;
                 }
@@ -12705,7 +12717,7 @@ impl InferenceWorkerRegistry {
                 continue;
             }
             if preference == AccelerationPreference::Auto && route.provider.is_gpu() {
-                let power_source = auto_pre_execution_power_source(plan.selection_power_source);
+                let power_source = refresh_auto_power_source(&mut execution_power_source);
                 if !auto_route_is_power_eligible(route, power_source) {
                     if let Some(target) = route.target.clone() {
                         execution_skipped_targets.push(SkippedBackend {
@@ -12713,10 +12725,8 @@ impl InferenceWorkerRegistry {
                             reason: auto_power_skip_reason(power_source),
                         });
                     }
-                    execution_power_source = Some(power_source);
                     continue;
                 }
-                execution_power_source = Some(power_source);
             }
             attempted = true;
             match self.prepare_route(route) {
@@ -12741,19 +12751,23 @@ impl InferenceWorkerRegistry {
                 self.retire_failed_route(route)?;
                 return Err(error.into());
             }
-            match route.dispatch(preference, |generation| {
-                route.supervisor.transcribe_correlated(
-                    artifact.clone(),
-                    Self::worker_preference_for_route(route, preference),
-                    audio,
-                    options.clone(),
-                    cancellation_snapshot,
-                    cancellation_generation,
-                    generation,
-                )
-            }) {
+            match route.dispatch(
+                preference,
+                || refresh_auto_power_source(&mut execution_power_source),
+                |generation| {
+                    route.supervisor.transcribe_correlated(
+                        artifact.clone(),
+                        Self::worker_preference_for_route(route, preference),
+                        audio,
+                        options.clone(),
+                        cancellation_snapshot,
+                        cancellation_generation,
+                        generation,
+                    )
+                },
+            ) {
                 Ok(RouteDispatch::Skipped(skipped)) => {
-                    self.retire_memory_denied_route(route, &plan)?;
+                    self.retire_skipped_route(route, &plan, skipped.reason)?;
                     execution_skipped_targets.push(*skipped);
                     continue;
                 }
@@ -12918,6 +12932,7 @@ impl InferenceWorkerRegistry {
             &artifact,
             preference == AccelerationPreference::Gpu,
         )?;
+        let mut execution_power_source = plan.selection_power_source;
         if plan.routes.is_empty() {
             self.retire_active_worker()?;
         }
@@ -12941,7 +12956,7 @@ impl InferenceWorkerRegistry {
                 && route.provider.is_gpu()
                 && !auto_route_is_power_eligible(
                     route,
-                    auto_pre_execution_power_source(plan.selection_power_source),
+                    refresh_auto_power_source(&mut execution_power_source),
                 )
             {
                 continue;
@@ -13050,15 +13065,19 @@ impl InferenceWorkerRegistry {
                     }
                 }
             }
-            match route.dispatch(preference, |generation| {
-                route.supervisor.health_on_generation(
-                    artifact.clone(),
-                    Self::worker_preference_for_route(route, preference),
-                    generation,
-                )
-            }) {
-                Ok(RouteDispatch::Skipped(_)) => {
-                    self.retire_memory_denied_route(route, &plan)?;
+            match route.dispatch(
+                preference,
+                || refresh_auto_power_source(&mut execution_power_source),
+                |generation| {
+                    route.supervisor.health_on_generation(
+                        artifact.clone(),
+                        Self::worker_preference_for_route(route, preference),
+                        generation,
+                    )
+                },
+            ) {
+                Ok(RouteDispatch::Skipped(skipped)) => {
+                    self.retire_skipped_route(route, &plan, skipped.reason)?;
                     continue;
                 }
                 Ok(RouteDispatch::Completed(())) => {
@@ -23737,6 +23756,103 @@ mod tests {
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
+    fn auto_selected_worker_rechecks_power_after_hello_before_dispatch() {
+        for spec in foreign_gpu_session_specs() {
+            let fixture = foreign_signed_gpu_session_fixture(spec);
+            let root = fixture.root.clone();
+            let model = gguf_artifact_fixture("auto-power-after-hello");
+            let RuntimeArtifact::Gguf(gguf) = &model.artifact else {
+                unreachable!()
+            };
+            let digest = &gguf.expected_sha256;
+            let probe =
+                bind_pack_hello(&fixture.context, &fixture.capability).unwrap()[0].backend_target();
+            let policy = fixture_auto_policy(&probe, digest, "power-change");
+            let mut observations = Vec::new();
+            for power in [PowerSource::Battery, PowerSource::Unknown] {
+                let mut capability = fixture.capability.clone();
+                // The launch observation takes priority over a simultaneous
+                // memory denial. Do not throttle a return to AC as low VRAM.
+                if power == PowerSource::Unknown {
+                    capability.devices[0].memory_available_bytes = 0;
+                }
+                let (tx, rx) = channel();
+                let launcher = Arc::new(
+                    TestLauncher::new([TestMode::CompatibilityPack {
+                        local: Box::new(fixture.local.clone()),
+                        capability,
+                        mutation: CompatibilityPackMutation::None,
+                        post_response: Some(tx),
+                    }])
+                    .with_pack_launch(fixture.context.clone()),
+                );
+                let mut route = verified_gpu_route(probe.backend, "fixture", "fixture", 'a');
+                route.target = Some(probe.clone());
+                route.supervisor = inference_supervisor_with_launcher(launcher);
+                let mut registry = InferenceWorkerRegistry::with_cpu_supervisor(
+                    InferenceWorkerSupervisor::unstarted(),
+                );
+                registry.gpu_routes_for_testing = Some(auto_qualified_gpu_route_catalog(
+                    verified_gpu_catalog(vec![route]),
+                    &policy,
+                    digest,
+                    PowerSource::Ac,
+                ));
+                let auto = AccelerationPreference::Auto;
+                let plan = registry
+                    .routes_for_preference(auto, &model.artifact)
+                    .unwrap();
+                let route = &plan.routes[0];
+                registry.prepare_route(route).unwrap();
+                let mut checked_live_worker = false;
+                let mut dispatched = false;
+                let result = route.dispatch(
+                    auto,
+                    || {
+                        checked_live_worker = route.supervisor.has_live_generation();
+                        power
+                    },
+                    |_| {
+                        dispatched = true;
+                        Ok(())
+                    },
+                );
+                if let Ok(RouteDispatch::Skipped(skipped)) = &result {
+                    registry
+                        .retire_skipped_route(route, &plan, skipped.reason)
+                        .unwrap();
+                    assert!(registry.active_route.lock().unwrap().is_none());
+                    assert!(
+                        registry
+                            .auto_gpu_routes
+                            .lock()
+                            .unwrap()
+                            .auto_admission_backoff
+                            .is_none()
+                    );
+                }
+                registry.shutdown().unwrap();
+                let received = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                observations.push((power, checked_live_worker, dispatched, received, result));
+            }
+            drop(fixture);
+            remove_foreign_gpu_session_fixture(root);
+            for (power, checked, dispatched, received, result) in observations {
+                assert!(
+                    checked,
+                    "power must be sampled after the selected worker Hello"
+                );
+                assert!(!dispatched && received.is_none());
+                let RouteDispatch::Skipped(skipped) = result.unwrap() else {
+                    panic!("discrete GPU was admitted after losing AC");
+                };
+                assert_eq!(skipped.reason, auto_power_skip_reason(power));
+            }
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
     fn auto_selected_worker_memory_accepts_the_floor_only_for_the_bound_generation() {
         for spec in foreign_gpu_session_specs() {
             let fixture = foreign_signed_gpu_session_fixture(spec);
@@ -23779,7 +23895,11 @@ mod tests {
             let mut unqualified = route.clone();
             unqualified.auto_admission = None;
             assert!(matches!(
-                unqualified.dispatch::<()>(auto, |_| panic!("missing qualification")),
+                unqualified.dispatch::<()>(
+                    auto,
+                    || panic!("unqualified"),
+                    |_| panic!("missing qualification")
+                ),
                 Err(RuntimeError::WorkerUnavailable(_))
             ));
             assert_eq!(launcher.launch_attempts.load(Ordering::Acquire), 0);
@@ -23791,7 +23911,9 @@ mod tests {
                     .map_err(worker_unavailable)?;
                 Ok(generation)
             };
-            let RouteDispatch::Completed(first) = route.dispatch(auto, operation).unwrap() else {
+            let RouteDispatch::Completed(first) =
+                route.dispatch(auto, || PowerSource::Ac, operation).unwrap()
+            else {
                 panic!("memory exactly at the evidence floor must be admitted");
             };
             let mut diagnostics: NativeRuntimeDiagnostics =
@@ -23830,7 +23952,11 @@ mod tests {
             let mut changed = route.clone();
             changed.target.as_mut().unwrap().driver_version = None;
             assert!(matches!(
-                changed.dispatch::<()>(auto, |_| panic!("different driver")),
+                changed.dispatch::<()>(
+                    auto,
+                    || panic!("unverified device"),
+                    |_| panic!("different driver")
+                ),
                 Err(RuntimeError::WorkerUnavailable(_))
             ));
             drop(changed);
@@ -23843,24 +23969,30 @@ mod tests {
             );
             assert_eq!(launcher.launches.load(Ordering::Acquire), 1);
             assert!(matches!(
-                route.dispatch::<()>(auto, |_| panic!(
-                    "replacement worker has no known free memory"
-                )),
+                route.dispatch::<()>(
+                    auto,
+                    || PowerSource::Ac,
+                    |_| panic!("replacement worker has no known free memory")
+                ),
                 Ok(RouteDispatch::Skipped(_))
             ));
             assert!(matches!(
-                route.dispatch(gpu, |generation| {
-                    assert!(generation.is_none());
-                    let current = transport.generation_context().map_err(worker_unavailable)?;
-                    assert_ne!(current.generation, first);
-                    assert_eq!(
-                        current.pack_bindings[0]
-                            .backend_target()
-                            .memory_available_bytes,
-                        0
-                    );
-                    Ok(())
-                }),
+                route.dispatch(
+                    gpu,
+                    || panic!("explicit GPU bypasses power policy"),
+                    |generation| {
+                        assert!(generation.is_none());
+                        let current = transport.generation_context().map_err(worker_unavailable)?;
+                        assert_ne!(current.generation, first);
+                        assert_eq!(
+                            current.pack_bindings[0]
+                                .backend_target()
+                                .memory_available_bytes,
+                            0
+                        );
+                        Ok(())
+                    }
+                ),
                 Ok(RouteDispatch::Completed(()))
             ));
             assert_eq!(launcher.launches.load(Ordering::Acquire), 2);
