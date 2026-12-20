@@ -36,6 +36,7 @@ $expectedCaptureFilters = @(
     'onnx_worker::windows_supervision_fault_tests::native_startup_crash_retires_child',
     'onnx_worker::windows_supervision_fault_tests::native_startup_timeout_retires_child',
     'onnx_worker::windows_supervision_fault_tests::native_startup_cancellation_retires_child',
+    'onnx_worker::tests::provider_discovery_discards_all_bindings_when_probe_retirement_fails',
     'onnx_worker::tests::retirement_failure_route_switch_retains_owner',
     'onnx_worker::tests::retirement_failure_retire_active_retains_owner',
     'onnx_worker::tests::retirement_failure_authority_rejection_retains_owner',
