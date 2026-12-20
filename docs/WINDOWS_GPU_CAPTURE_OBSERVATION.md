@@ -721,6 +721,19 @@ It compares each of five cold and twenty warm CPU/GPU pairs and counts
 distinct digests across all 25 measurements per target. This catches shared
 drift even when the two targets agree in every pair.
 
+`cold.requests` lists the ten measured cold requests in acquisition order.
+Each row contains only `pair_index`, `order_in_pair`, `target`, `end_to_end_ms`,
+`model_load_ms` and `backend_ms`. Compare the first GPU request with the next
+four to see whether an expensive first launch coincides with model loading
+or backend processing. The remaining elapsed time includes other work such
+as verification, process startup and observation. It cannot be attributed to
+any one of them. A fresh worker does not imply a cold driver cache.
+
+The model load and decode run sequentially within the request. The comparison
+rejects inconsistent durations, including on the two priming records. A zero
+load or backend duration remains zero. Every measured cold request still
+counts toward p95, which is the maximum of five samples per target.
+
 Cold and warm results separately report nearest-rank p50 and p95 for
 instrumented end-to-end time, backend time, sampled private commit and GPU
 local/non-local segment usage. Segment usage is not physical VRAM occupancy.
