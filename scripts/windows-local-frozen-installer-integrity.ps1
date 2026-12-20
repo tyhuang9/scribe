@@ -389,6 +389,11 @@ function Assert-WindowsLocalFrozenCampaignJson([string]$Text) {
     $document = $null
     try {
         $document = [System.Text.Json.JsonDocument]::Parse($Text, $options)
+        # ConvertFrom-Json enumerates a singleton array as its only element.
+        # Check the actual JSON root before PowerShell can discard that shape.
+        if ($document.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+            throw 'Campaign root must be an object.'
+        }
         Assert-WindowsLocalFrozenJsonElementHasNoPropertyCollisions $document.RootElement
     }
     catch {
@@ -449,10 +454,7 @@ function Get-WindowsLocalFrozenCampaignHandshakeDigest(
     }
 }
 
-function Assert-WindowsLocalFrozenCampaignGpuIdentity(
-    [psobject]$Identity,
-    [psobject]$Expected
-) {
+function Assert-WindowsLocalFrozenCampaignGpuIdentityShape([psobject]$Identity) {
     Assert-WindowsLocalFrozenExactProperties $Identity @(
         'backend', 'provider', 'stable_device', 'driver', 'device_class', 'vendor',
         'memory_total_bytes', 'pack_id', 'pack_version', 'pack_sha256',
@@ -469,15 +471,24 @@ function Assert-WindowsLocalFrozenCampaignGpuIdentity(
             throw "Installed GPU observation campaign GPU identity has an invalid $property."
         }
     }
+    $null = Assert-WindowsLocalFrozenCampaignInteger $Identity.memory_total_bytes 'Installed GPU observation campaign memory total' -Positive
+    $null = Assert-WindowsLocalFrozenCampaignInteger $Identity.pack_security_epoch 'Installed GPU observation campaign pack security epoch'
+    $null = Assert-WindowsLocalFrozenCampaignInteger $Identity.runtime_abi 'Installed GPU observation campaign runtime ABI'
+}
+
+function Assert-WindowsLocalFrozenCampaignGpuIdentity(
+    [psobject]$Identity,
+    [psobject]$Expected
+) {
+    Assert-WindowsLocalFrozenCampaignGpuIdentityShape $Identity
     if ([string]$Identity.backend -cne [string]$Expected.Backend -or
         [string]$Identity.provider -cne [string]$Expected.Provider -or
         [string]$Identity.stable_device -cne [string]$Expected.StableDevice -or
         [string]$Identity.pack_id -cne [string]$Expected.PackId -or
         [string]$Identity.pack_version -cne [string]$Expected.PackVersion -or
         [string]$Identity.pack_sha256 -cne [string]$Expected.PackSha256 -or
-        (Assert-WindowsLocalFrozenCampaignInteger $Identity.pack_security_epoch 'Installed GPU observation campaign pack security epoch') -ne [int64]$Expected.PackSecurityEpoch -or
-        (Assert-WindowsLocalFrozenCampaignInteger $Identity.runtime_abi 'Installed GPU observation campaign runtime ABI') -ne [int64]$Expected.RuntimeAbi -or
-        (Assert-WindowsLocalFrozenCampaignInteger $Identity.memory_total_bytes 'Installed GPU observation campaign memory total' -Positive) -le 0) {
+        [int64]$Identity.pack_security_epoch -ne [int64]$Expected.PackSecurityEpoch -or
+        [int64]$Identity.runtime_abi -ne [int64]$Expected.RuntimeAbi) {
         throw 'Installed GPU observation campaign report does not bind the requested verified pack/backend/stable device.'
     }
 }
@@ -769,6 +780,33 @@ function Get-WindowsLocalFrozenCampaignPairTarget([int]$PairIndex, [int]$OrderIn
     return 'cpu'
 }
 
+function Assert-WindowsLocalFrozenCampaignEnvelope([psobject]$Report, [int]$Schema) {
+    $fields = @(
+        'schema_version', 'kind', 'unsigned', 'unqualified', 'auto_eligible',
+        'release_approved', 'collector_build_revision', 'expected_power', 'inputs',
+        'gpu_identity', 'incomplete', 'cleanup_complete', 'captures', 'runs',
+        'unavailable', 'environmental_controls'
+    )
+    if ($Schema -eq 4) { $fields += 'base_power_scheme_guard' }
+    Assert-WindowsLocalFrozenExactProperties $report $fields 'Installed GPU observation campaign report'
+    if (($report.schema_version -isnot [int32] -and $report.schema_version -isnot [int64]) -or
+        $Schema -notin @(3, 4) -or $report.schema_version -ne $Schema -or
+        $report.kind -isnot [string] -or [string]$report.kind -cne 'windows_gpu_capture_campaign' -or
+        $report.unsigned -isnot [bool] -or -not $report.unsigned -or
+        $report.unqualified -isnot [bool] -or -not $report.unqualified -or
+        $report.auto_eligible -isnot [bool] -or $report.auto_eligible -or
+        $report.release_approved -isnot [bool] -or $report.release_approved -or
+        $report.incomplete -isnot [bool] -or $report.incomplete -or
+        $report.cleanup_complete -isnot [bool] -or -not $report.cleanup_complete -or
+        $report.collector_build_revision -isnot [string] -or
+        $report.collector_build_revision -cnotmatch '\A[ -~]{12,96}\z' -or
+        $report.expected_power -isnot [string] -or
+        $report.expected_power -cnotmatch '\A(?:ac|battery)\z') {
+        throw 'Installed GPU observation campaign report has invalid local-only completion or identity flags.'
+    }
+    Assert-WindowsLocalFrozenExactProperties $report.inputs @('model_sha256', 'wav_sha256') 'Installed GPU observation campaign inputs'
+}
+
 function Read-WindowsLocalFrozenCaptureCampaignReport(
     [string]$ReportPath,
     [psobject]$Expected
@@ -784,28 +822,11 @@ function Read-WindowsLocalFrozenCaptureCampaignReport(
     catch {
         throw 'Installed GPU observation campaign report is not valid JSON.'
     }
-    Assert-WindowsLocalFrozenExactProperties $report @(
-        'schema_version', 'kind', 'unsigned', 'unqualified', 'auto_eligible',
-        'release_approved', 'collector_build_revision', 'expected_power', 'inputs',
-        'gpu_identity', 'incomplete', 'cleanup_complete', 'captures', 'runs',
-        'unavailable', 'environmental_controls'
-    ) 'Installed GPU observation campaign report'
-    if (($report.schema_version -isnot [int32] -and $report.schema_version -isnot [int64]) -or
-        [int]$report.schema_version -ne 3 -or
-        $report.kind -isnot [string] -or [string]$report.kind -cne 'windows_gpu_capture_campaign' -or
-        $report.unsigned -isnot [bool] -or -not $report.unsigned -or
-        $report.unqualified -isnot [bool] -or -not $report.unqualified -or
-        $report.auto_eligible -isnot [bool] -or $report.auto_eligible -or
-        $report.release_approved -isnot [bool] -or $report.release_approved -or
-        $report.incomplete -isnot [bool] -or $report.incomplete -or
-        $report.cleanup_complete -isnot [bool] -or -not $report.cleanup_complete -or
-        $report.collector_build_revision -isnot [string] -or
-        [string]$report.collector_build_revision -cne [string]$Expected.CollectorBuildRevision -or
-        $report.expected_power -isnot [string] -or
-        [string]$report.expected_power -cne [string]$Expected.CampaignPower) {
+    Assert-WindowsLocalFrozenCampaignEnvelope $report 3
+    if ($report.collector_build_revision -cne [string]$Expected.CollectorBuildRevision -or
+        $report.expected_power -cne [string]$Expected.CampaignPower) {
         throw 'Installed GPU observation campaign report has invalid local-only completion or identity flags.'
     }
-    Assert-WindowsLocalFrozenExactProperties $report.inputs @('model_sha256', 'wav_sha256') 'Installed GPU observation campaign inputs'
     if ($report.inputs.model_sha256 -isnot [string] -or
         [string]$report.inputs.model_sha256 -cne [string]$Expected.ModelSha256 -or
         $report.inputs.wav_sha256 -isnot [string] -or
@@ -813,6 +834,13 @@ function Read-WindowsLocalFrozenCaptureCampaignReport(
         throw 'Installed GPU observation campaign report does not bind the installed model and requested WAV identities.'
     }
     Assert-WindowsLocalFrozenCampaignGpuIdentity $report.gpu_identity $Expected
+    Assert-WindowsLocalFrozenCampaignRecords $report $Expected.CampaignPower
+    return [pscustomobject]@{ Report = $report; Bytes = $serialized.Bytes }
+}
+
+# Shared structural checks only. The installed reader above independently binds
+# its schema and identities before validating the complete request sequence.
+function Assert-WindowsLocalFrozenCampaignRecords([psobject]$Report, [string]$CampaignPower) {
     Assert-WindowsLocalFrozenExactProperties $report.unavailable @('inference_thread_count', 'thermal_state') 'Installed GPU observation campaign unavailable observations'
     Assert-WindowsLocalFrozenCampaignUnavailableField $report.unavailable.inference_thread_count 'unsupported_by_pinned_runtime_api' 'Installed GPU observation campaign inference thread count'
     Assert-WindowsLocalFrozenCampaignUnavailableField $report.unavailable.thermal_state 'not_observed' 'Installed GPU observation campaign thermal state'
@@ -901,10 +929,10 @@ function Read-WindowsLocalFrozenCaptureCampaignReport(
             $run.target -isnot [string] -or [string]$run.target -cne $target -or
             $run.generation_ref -isnot [string] -or [string]$run.generation_ref -cne $generationReference -or
             $run.status -isnot [string] -or [string]$run.status -cne 'succeeded' -or
-            $run.power_source_before -isnot [string] -or [string]$run.power_source_before -cne [string]$Expected.CampaignPower -or
-            $run.power_source_after -isnot [string] -or [string]$run.power_source_after -cne [string]$Expected.CampaignPower -or
+            $run.power_source_before -isnot [string] -or [string]$run.power_source_before -cne $CampaignPower -or
+            $run.power_source_after -isnot [string] -or [string]$run.power_source_after -cne $CampaignPower -or
             $run.warm_reused -isnot [bool] -or [bool]$run.warm_reused -ne ($phase -ceq 'warm') -or
-            $run.normalized_transcript_sha256 -isnot [string] -or [string]$run.normalized_transcript_sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            $run.normalized_transcript_sha256 -isnot [string] -or [string]$run.normalized_transcript_sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
             throw 'Installed GPU observation campaign request sequence or completion state is invalid.'
         }
         if ($null -ne $pairIndex -and
@@ -924,7 +952,6 @@ function Read-WindowsLocalFrozenCaptureCampaignReport(
         Assert-WindowsLocalFrozenCampaignAdmissionMemory $run $target $report.gpu_identity
         Assert-WindowsLocalFrozenCampaignAffinityPair $run.worker_process_affinity
     }
-    return [pscustomobject]@{ Report = $report; Bytes = $serialized.Bytes }
 }
 
 function Publish-WindowsLocalFrozenNewReport([string]$OutputPath, [byte[]]$Bytes, [int]$MaximumBytes = 1MB) {

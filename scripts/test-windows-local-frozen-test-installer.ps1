@@ -1,3 +1,5 @@
+param([switch]$CampaignComparisonOnly)
+
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -211,7 +213,14 @@ function Add-FixtureObservationPack([string]$Root, [string]$Backend = 'cuda') {
     Refresh-BundleInventory $Root
 }
 
-function New-FixtureCampaignReport([string]$Power, [string]$Backend = 'cuda') {
+function New-FixtureCampaignReport(
+    [string]$Power, [string]$Backend = 'cuda',
+    [string]$ProviderId = $Backend,
+    [string]$Device = $global:WindowsLocalFrozenVerifierDevice,
+    [string]$Revision = $global:WindowsLocalFrozenVerifierRevision,
+    [string]$ModelDigest = $global:WindowsLocalFrozenVerifierModelSha256,
+    [string]$WavDigest = $global:WindowsLocalFrozenVerifierWavSha256
+) {
     # Independent synthetic producer, not a worker or an SCIF authenticator.
     # Literal target schedule and independent length-prefixed hashing ensure
     # the validator is not generating its own expected captures.
@@ -250,19 +259,19 @@ function New-FixtureCampaignReport([string]$Power, [string]$Backend = 'cuda') {
             sampled_min_budget_bytes = 64; sampled_min_available_for_reservation_bytes = 32
         } }
         $provider = { [ordered]@{
-            status = 'available'; backend = $Backend; provider_id = $Backend;
-            stable_device = $global:WindowsLocalFrozenVerifierDevice; memory_total_bytes = 64;
+            status = 'available'; backend = $Backend; provider_id = $ProviderId;
+            stable_device = $Device; memory_total_bytes = 64;
             provider_reported_memory_free_bytes = 32; value_semantics = 'native_backend_defined'; admission_validity = 'unestablished'
         } }
         $availability = {
             if ($Backend -ceq 'cuda') {
                 return [ordered]@{
-                    status = 'observed'; backend = $Backend; provider_id = $Backend; stable_device = $global:WindowsLocalFrozenVerifierDevice;
+                    status = 'observed'; backend = $Backend; provider_id = $ProviderId; stable_device = $Device;
                     memory_total_bytes = 64; available_memory_bytes = 32; source = [ordered]@{ method = 'cuda_mem_get_info' }
                 }
             }
             return [ordered]@{
-                status = 'observed'; backend = $Backend; provider_id = $Backend; stable_device = $global:WindowsLocalFrozenVerifierDevice;
+                status = 'observed'; backend = $Backend; provider_id = $ProviderId; stable_device = $Device;
                 memory_total_bytes = 1024; available_memory_bytes = 384;
                 source = [ordered]@{
                     method = 'vulkan_memory_budget'; heap_selection = 'device_local_heaps'; heaps = @(
@@ -313,11 +322,11 @@ function New-FixtureCampaignReport([string]$Power, [string]$Backend = 'cuda') {
     }
     return [ordered]@{
         schema_version = 3; kind = 'windows_gpu_capture_campaign'; unsigned = $true; unqualified = $true;
-        auto_eligible = $false; release_approved = $false; collector_build_revision = $global:WindowsLocalFrozenVerifierRevision;
+        auto_eligible = $false; release_approved = $false; collector_build_revision = $Revision;
         expected_power = $Power; incomplete = $false; cleanup_complete = $true;
-        inputs = [ordered]@{ model_sha256 = $global:WindowsLocalFrozenVerifierModelSha256; wav_sha256 = $global:WindowsLocalFrozenVerifierWavSha256 };
+        inputs = [ordered]@{ model_sha256 = $ModelDigest; wav_sha256 = $WavDigest };
         gpu_identity = [ordered]@{
-            backend = $Backend; provider = $Backend; stable_device = $global:WindowsLocalFrozenVerifierDevice;
+            backend = $Backend; provider = $ProviderId; stable_device = $Device;
             driver = 'fixture-driver'; device_class = 'discrete_gpu'; vendor = 'nvidia'; memory_total_bytes = 64;
             pack_id = 'c'; pack_version = '1'; pack_sha256 = ('c' * 64 -join ''); pack_security_epoch = 1; runtime_abi = 1
         };
@@ -626,6 +635,156 @@ function Remove-TestRootSafely([string]$Path) {
     }
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }
+
+function Test-CampaignComparison {
+    . (Join-Path $PSScriptRoot 'windows-local-frozen-installer-integrity.ps1')
+    $path = Join-Path $testRoot 'private campaign [Ω].json'
+    $command = Join-Path $PSScriptRoot 'compare-windows-gpu-campaign.ps1'
+    function New-ComparisonFixture([string]$Backend = 'cuda') {
+        $report = New-FixtureCampaignReport 'battery' $Backend "transcribe-cpp-ggml-$Backend" 'private-device' ('4' * 40) ('5' * 64) ('6' * 64)
+        foreach ($run in $report.runs) {
+            if (-not $run.measured) {
+                $run.end_to_end_ms = 99999
+                $run.normalized_transcript_sha256 = 'e' * 64
+                continue
+            }
+            $run.normalized_transcript_sha256 = 'a' * 64
+            $run.end_to_end_ms = if ($run.target -ceq 'cpu') { 100 } else { 110 }
+            $run.backend_ms = 21 - $run.pair_index
+            $run.sampled_max_private_usage_bytes = 1000 + $run.pair_index
+        }
+        return $report
+    }
+    function Invoke-Comparison([object]$Report, [int]$ExitCode, [string]$Expected = '', [switch]$WrongPin) {
+        $json = if ($Report -is [string]) { $Report } else { $Report | ConvertTo-Json -Compress -Depth 24 }
+        Write-Utf8 $path $json
+        $digest = (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+        $pin = if ($WrongPin) { 'f' * 64 } else { $digest }
+        $arguments = @('-NoProfile', '-NonInteractive', '-File', $command, '-ReportPath', $path, '-ReportSha256', $pin)
+        if ($Expected) { $arguments += @('-ExpectedTranscriptSha256', $Expected) }
+        $PSNativeCommandUseErrorActionPreference = $false
+        $lines = @(& (Join-Path $PSHOME 'pwsh.exe') @arguments 2>&1)
+        Assert-Equal $LASTEXITCODE $ExitCode 'Campaign comparison exit status'
+        Assert-Equal $lines.Count 1 'Campaign comparison must emit exactly one summary or rejection'
+        Assert-Equal (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant() $digest 'Campaign comparison modified the input'
+        $line = [string]$lines[0]
+        Assert-True ($line -cnotmatch 'private-device|private campaign|fixture-driver|[0-9a-f]{40}|53434946') 'Comparison exposed private fields'
+        if ($ExitCode -eq 1) {
+            Assert-Equal $line 'Windows GPU campaign comparison rejected. Check the file, digests and completed campaign format.' 'Comparison rejection'
+            return
+        }
+        $summary = $line | ConvertFrom-Json -Depth 12
+        Assert-True ($summary.unsigned -and $summary.unqualified -and -not $summary.auto_eligible -and -not $summary.release_approved) 'Comparison granted authority'
+        Assert-Equal $summary.cold.measured_pairs 5 'Cold measured count'
+        Assert-Equal $summary.warm.measured_pairs 20 'Warm measured count'
+        return $summary
+    }
+
+    $baseline = New-ComparisonFixture 'vulkan'
+    $baseline.runs[50].end_to_end_ms = 111 # Warm pair 20 is GPU-first. One outlier is above rank 19.
+    $result = Invoke-Comparison $baseline 0 ('a' * 64)
+    Assert-True (-not $result.base_power_scheme_guarded -and $result.differences.Count -eq 0) 'Unexpected schema-3 difference'
+    Assert-True ($result.backend -ceq 'vulkan' -and $result.power -ceq 'battery') 'Comparison lost the requested lane'
+    Assert-Equal $result.expected_transcript_mismatches 0 'Priming changed parity'
+    Assert-Equal $result.cold.cpu.backend_ms.p50 18 'Cold median rank'
+    Assert-Equal $result.cold.cpu.backend_ms.p95 20 'Cold p95 rank'
+    Assert-Equal $result.warm.gpu.backend_ms.p50 10 'Warm median rank'
+    Assert-Equal $result.warm.gpu.backend_ms.p95 19 'Warm p95 rank'
+    Assert-Equal $result.warm.gpu.end_to_end_ms.p95 110 'Inclusive p95 threshold'
+    Assert-Equal $result.warm.cpu.sampled_max_private_usage_bytes.p95 1019 'Sampled private commit'
+    Assert-Equal $result.cold.gpu.sampled_max_local_usage_bytes.p95 8 'Sampled local usage'
+    Assert-Equal $result.warm.gpu.sampled_max_non_local_usage_bytes.p50 8 'Sampled non-local usage'
+    $baseline.runs[49].end_to_end_ms = 111
+    $baseline.runs[2].end_to_end_ms = 111
+    $result = Invoke-Comparison $baseline 2
+    Assert-Equal ($result.differences -join ',') 'cold_gpu_p95_exceeded,warm_gpu_p95_exceeded' 'Independent cold and warm timing failures'
+
+    $large = New-ComparisonFixture
+    foreach ($run in $large.runs) {
+        $run.end_to_end_ms = if ($run.target -ceq 'gpu') { 8800000000000000000L } else { 8000000000000000000L }
+    }
+    $large.runs[1].end_to_end_ms++
+    $result = Invoke-Comparison $large 2
+    Assert-Equal ($result.differences -join ',') 'cold_gpu_p95_exceeded' 'Exact integer comparison above the 64-bit product limit'
+
+    $guarded = New-ComparisonFixture
+    $guarded.schema_version = 4
+    $guarded.base_power_scheme_guard = [ordered]@{
+        method = 'powrprof_active_base_scheme_ac_dc_indexes_v1'; snapshot_sha256 = '7' * 64
+        subgroup_count = 64; setting_count = 1024; checks_attempted = 108; checks_completed = 108
+        query_elapsed_micros = 0; effective_policy_observed = $false; continuous_stability_established = $false
+    }
+    foreach ($run in $guarded.runs) {
+        if ($run.target -ceq 'gpu') { $run.normalized_transcript_sha256 = 'b' * 64 }
+    }
+    $result = Invoke-Comparison $guarded 2
+    Assert-True ($result.base_power_scheme_guarded -and $null -eq $result.expected_transcript_mismatches) 'Guarded run invented an expected transcript'
+    Assert-Equal ($result.differences -join ',') 'transcript_pair_mismatch' 'Stable backend mismatch'
+    Assert-Equal $result.cold.transcript_pair_mismatches 5 'Cold pair mismatch count'
+    Assert-Equal $result.warm.transcript_pair_mismatches 20 'Warm pair mismatch count'
+    Write-Utf8 $path ($guarded | ConvertTo-Json -Depth 24)
+    Invoke-ExpectedFailure { Read-WindowsLocalFrozenCaptureCampaignReport $path ([pscustomobject]@{}) } 'unexpected or missing fields'
+    $guarded.base_power_scheme_guard.checks_completed = 107
+    Invoke-Comparison $guarded 1
+    $guarded.base_power_scheme_guard.checks_completed = 108
+    $guarded.base_power_scheme_guard.effective_policy_observed = $true
+    Invoke-Comparison $guarded 1
+    $guarded.base_power_scheme_guard.effective_policy_observed = $false
+    $guarded.schema_version = 3
+    Invoke-Comparison $guarded 1
+
+    $drift = New-ComparisonFixture
+    $result = Invoke-Comparison $drift 2 ('d' * 64)
+    Assert-Equal $result.expected_transcript_mismatches 50 'Both backends can agree on a wrong transcript'
+    Assert-Equal ($result.differences -join ',') 'expected_transcript_mismatch' 'Expected digest disagreement'
+    foreach ($run in $drift.runs) {
+        if ($run.phase -ceq 'warm') { $run.normalized_transcript_sha256 = 'd' * 64 }
+    }
+    $result = Invoke-Comparison $drift 2
+    Assert-Equal ($result.differences -join ',') 'cpu_transcript_varies,gpu_transcript_varies' 'Cross-phase drift can preserve pair agreement'
+    $drift.runs[50].normalized_transcript_sha256 = 'a' * 64
+    $result = Invoke-Comparison $drift 2 ('a' * 64)
+    Assert-Equal $result.warm.transcript_pair_mismatches 1 'Alternating order lost the last GPU-first pair'
+    Assert-Equal $result.expected_transcript_mismatches 39 'Wrong individual request mismatch count'
+    Invoke-Comparison $drift 1 -WrongPin
+    Invoke-Comparison $drift 1 ('0' * 64)
+    $driftJson = $drift | ConvertTo-Json -Compress -Depth 24
+    Invoke-Comparison "[$driftJson]" 1
+    Invoke-Comparison ($driftJson.Replace('"unsigned":true', '"unsigned":true,"Unsigned":true')) 1
+    foreach ($change in @(
+        { param($r) $r.incomplete = $true },
+        { param($r) $r.cleanup_complete = $false },
+        { param($r) $r.auto_eligible = $true },
+        { param($r) $r.schema_version = 4 },
+        { param($r) $r.runs[0].normalized_transcript_sha256 += [char]10 },
+        { param($r) $r.runs[1].normalized_transcript_sha256 = '0' * 64 },
+        { param($r) $r.gpu_identity.provider = 'transcribe-cpp-ggml-vulkan' },
+        { param($r) $r.runs[4].power_source_after = 'ac' },
+        { param($r) $r.runs[2].target = 'cpu' },
+        { param($r) $r.runs[10].measured = $true },
+        { param($r) $r.runs[51].status = 'failed' },
+        { param($r) $r.captures[0].digest_sha256 = 'a' * 64 },
+        { param($r) $r.runs[1].backend_ms = 111 }
+    )) {
+        $invalid = New-ComparisonFixture
+        & $change $invalid
+        Invoke-Comparison $invalid 1
+    }
+}
+
+$previousExitCode = Get-Variable LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
+$savedExitCode = if ($null -ne $previousExitCode) { $previousExitCode.Value }
+try {
+    Test-CampaignComparison
+    Write-Output "Windows offline GPU campaign comparison passed ($script:Assertions assertions)."
+}
+finally {
+    if ($null -ne $previousExitCode) { $global:LASTEXITCODE = $savedExitCode }
+    else { Remove-Variable LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue }
+    Remove-TestRootSafely $testRoot
+}
+if ($CampaignComparisonOnly) { return }
+$script:Assertions = 0
 
 $previousCi = $env:CI
 $previousGitHubActions = $env:GITHUB_ACTIONS
@@ -1553,6 +1712,7 @@ public static class FakeIscc {
         }
         $validCampaignJson = (New-FixtureCampaignReport 'ac') | ConvertTo-Json -Depth 24 -Compress
         foreach ($invalidJson in @(
+            "[$validCampaignJson]",
             $validCampaignJson.Replace('"unsigned":true', '"unsigned":true,"unsigned":true'),
             $validCampaignJson.Replace('"unsigned":true', '"unsigned":true,"Unsigned":true'),
             $validCampaignJson.Replace('"status":"succeeded"', '"status":"succeeded","Status":"succeeded"'),
