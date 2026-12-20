@@ -497,6 +497,7 @@ try {
             'onnx_worker::tests::auto_selected_worker_memory_rejects_cancelled_or_invalid_audio_before_launch',
             'gpu_auto_qualification::tests::pack_power_gate_requires_an_exact_battery_eligible_entry',
             'onnx_worker::tests::auto_power_prefilter_excludes_discrete_only_verified_leases_before_probe',
+            'onnx_worker::tests::auto_warm_mixed_pack_reconsiders_both_devices_when_power_changes',
             'onnx_worker::tests::gpu_pack_probe_projects_auto_power_prefilter_diagnostic',
             'gpu_worker_pack::tests::discovery_diagnostics_are_categorical_path_free_and_bounded',
             'windows_gpu_capture::telemetry::tests',
