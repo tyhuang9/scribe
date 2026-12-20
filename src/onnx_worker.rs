@@ -10460,6 +10460,25 @@ pub(crate) fn run_production_gpu_pack_probe() -> ProductionGpuPackProbeReport {
     }
 }
 
+/// Windows can rule out all packs before opening the catalog or epoch ledger.
+/// A possible match still needs normal discovery and full pack qualification.
+fn discover_auto_packs_for_model(
+    policy: &AutoQualificationPolicy,
+    model_digest: &str,
+    power_source: PowerSource,
+    discover: impl FnOnce() -> crate::gpu_worker_pack::PackLeaseDiscovery,
+) -> Option<crate::gpu_worker_pack::PackLeaseDiscovery> {
+    if cfg!(all(windows, target_arch = "x86_64")) && !policy.has_model_evidence(model_digest) {
+        return None;
+    }
+    Some(auto_qualified_pack_discovery(
+        discover(),
+        policy,
+        model_digest,
+        power_source,
+    ))
+}
+
 /// Filters immutable pack metadata before constructing a probe supervisor. A
 /// non-matching pack is never loaded merely to find out whether it would be
 /// fast enough: release evidence, not machine calibration, is authoritative.
@@ -11622,29 +11641,23 @@ impl InferenceWorkerRegistry {
         artifact: &RuntimeArtifact,
         allow_unprobed_idle_health: bool,
     ) -> Result<InferenceWorkerRoutePlan, RuntimeError> {
+        let cpu_plan = |diagnostic| InferenceWorkerRoutePlan {
+            routes: Arc::clone(&self.routes),
+            diagnostic,
+            health: None,
+            selection_power_source: None,
+            skipped_targets: Vec::new(),
+            auto_live_admission: None,
+        };
         if preference == AccelerationPreference::Cpu {
-            return Ok(InferenceWorkerRoutePlan {
-                routes: Arc::clone(&self.routes),
-                diagnostic: None,
-                health: None,
-                selection_power_source: None,
-                skipped_targets: Vec::new(),
-                auto_live_admission: None,
-            });
+            return Ok(cpu_plan(None));
         }
         if preference == AccelerationPreference::Auto {
             let RuntimeArtifact::Gguf(model) = artifact else {
-                return Ok(InferenceWorkerRoutePlan {
-                    routes: Arc::clone(&self.routes),
-                    diagnostic: Some(
-                        "Auto GPU qualification applies only to verified GGUF worker packs; Auto selected CPU"
-                            .to_owned(),
-                    ),
-                    health: None,
-                    selection_power_source: None,
-                    skipped_targets: Vec::new(),
-                    auto_live_admission: None,
-                });
+                return Ok(cpu_plan(Some(
+                    "Auto GPU qualification applies only to verified GGUF worker packs; Auto selected CPU"
+                        .to_owned(),
+                )));
             };
             #[cfg(test)]
             if let Some(catalog) = self.gpu_routes_for_testing.as_ref() {
@@ -11673,45 +11686,35 @@ impl InferenceWorkerRegistry {
             let policy = match AutoQualificationPolicy::embedded_current_platform() {
                 Ok(policy) => policy,
                 Err(error) => {
-                    return Ok(InferenceWorkerRoutePlan {
-                        routes: Arc::clone(&self.routes),
-                        diagnostic: Some(format!(
-                            "Auto GPU qualification manifest was rejected; Auto selected CPU: {error}"
-                        )),
-                        health: None,
-                        selection_power_source: None,
-                        skipped_targets: Vec::new(),
-                        auto_live_admission: None,
-                    });
+                    return Ok(cpu_plan(Some(format!(
+                        "Auto GPU qualification manifest was rejected; Auto selected CPU: {error}"
+                    ))));
                 }
             };
             // This selection-time fact is also the volatile admission witness.
             // Execution obtains a fresh fact again immediately before a GPU
             // starts work, so this short cache can never authorize a route.
             let selection_power_source = PowerSource::current();
-            // Filter verified pack descriptors before creating any provider
-            // probe. The checked-in production policy has zero entries, so
-            // ordinary releases take this CPU path without loading a GPU DLL.
-            let discovery = auto_qualified_pack_discovery(
-                crate::gpu_worker_pack::discover_production_pack_leases(),
+            let Some(discovery) = discover_auto_packs_for_model(
                 policy,
                 &model.expected_sha256,
                 selection_power_source,
-            );
+                crate::gpu_worker_pack::discover_production_pack_leases,
+            ) else {
+                return Ok(cpu_plan(Some(
+                    "No GPU backend qualifies for this model in this release. Auto selected CPU."
+                        .to_owned(),
+                )));
+            };
             if discovery.leases.is_empty() {
                 let mut diagnostic = discovery.diagnostic_summary();
                 if !diagnostic.is_empty() {
                     diagnostic.push_str("; ");
                 }
                 diagnostic.push_str("Auto selected the guaranteed CPU fallback");
-                return Ok(InferenceWorkerRoutePlan {
-                    routes: Arc::clone(&self.routes),
-                    diagnostic: Some(diagnostic.chars().take(MAX_DIAGNOSTIC_BYTES).collect()),
-                    health: None,
-                    selection_power_source: None,
-                    skipped_targets: Vec::new(),
-                    auto_live_admission: None,
-                });
+                return Ok(cpu_plan(Some(
+                    diagnostic.chars().take(MAX_DIAGNOSTIC_BYTES).collect(),
+                )));
             }
             let discovery_fingerprint =
                 auto_gpu_discovery_fingerprint(&discovery, policy, &model.expected_sha256);
@@ -23328,6 +23331,44 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn auto_without_model_evidence_retains_the_warm_cpu_worker() {
+        let launcher = Arc::new(TestLauncher::new([TestMode::RuntimeLoad]));
+        let supervisor = inference_supervisor_with_launcher(Arc::clone(&launcher));
+        let registry = InferenceWorkerRegistry::with_cpu_supervisor(supervisor.clone());
+        let fixture = gguf_artifact_fixture("auto-no-model-evidence");
+        let preference = AccelerationPreference::Auto;
+        let execution = registry.load(fixture.artifact.clone(), preference).unwrap();
+        let resolved = execution.diagnostics.resolved_acceleration;
+        assert_eq!(resolved.resolved, ComputeDevice::Cpu);
+        let selection = resolved.selection.unwrap();
+        assert_eq!(selection.reason, BackendSelectionReason::AutoCpuFallback);
+        assert!(selection.fallback_history.is_empty());
+        let generation = supervisor.transport.current_generation().unwrap().unwrap();
+        assert!(supervisor.has_loaded_artifact(&fixture.artifact, preference));
+
+        let plan = registry
+            .routes_for_preference(preference, &fixture.artifact)
+            .unwrap();
+        assert_eq!(plan.routes.len(), 1);
+        assert_eq!(plan.routes[0].provider, WorkerProvider::Cpu);
+        assert!(registry.prepare_route(&plan.routes[0]).is_ok());
+        assert_eq!(
+            supervisor.transport.current_generation().unwrap(),
+            Some(generation)
+        );
+        assert!(supervisor.has_loaded_artifact(&fixture.artifact, preference));
+        assert_eq!(launcher.launches.load(Ordering::Acquire), 1);
+        registry.retire_active_worker().unwrap();
+        assert!(
+            resolved
+                .diagnostic
+                .unwrap()
+                .contains("No GPU backend qualifies for this model")
+        );
+    }
+
+    #[test]
     fn auto_gpu_oom_falls_back_to_cpu_and_invalidates_the_cached_binding() {
         let gpu_launcher = Arc::new(TestLauncher::new([TestMode::RuntimeFailureOnLoad(
             RuntimeError::OutOfMemory("fixture GPU allocation failed".to_owned()),
@@ -24315,22 +24356,40 @@ mod tests {
                 &[DeviceClass::DiscreteGpu],
             );
 
-            let ac = auto_qualified_pack_discovery(
-                discovery(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            for policy in [
+                AutoQualificationPolicy::embedded_windows_x64().unwrap(),
+                &discrete_only,
+            ] {
+                assert!(
+                    discover_auto_packs_for_model(
+                        policy,
+                        &"d".repeat(64),
+                        PowerSource::Ac,
+                        || panic!("an unqualified model must not open the pack catalog"),
+                    )
+                    .is_none()
+                );
+            }
+
+            let ac = discover_auto_packs_for_model(
                 &discrete_only,
                 &model_digest,
                 PowerSource::Ac,
-            );
+                discovery,
+            )
+            .expect("a matching model must still discover verified packs");
             assert_eq!(ac.leases.len(), 1);
             assert!(ac.diagnostics.is_empty());
 
             for power_source in [PowerSource::Battery, PowerSource::Unknown] {
-                let filtered = auto_qualified_pack_discovery(
-                    discovery(),
+                let filtered = discover_auto_packs_for_model(
                     &discrete_only,
                     &model_digest,
                     power_source,
-                );
+                    discovery,
+                )
+                .unwrap();
                 assert!(
                     filtered.leases.is_empty(),
                     "{power_source:?} must not construct a provider probe for a discrete-only pack"
@@ -28688,6 +28747,39 @@ mod tests {
         );
         assert!(first.is_finite() && second.is_finite());
         assert_eq!(after_reset, first);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "requires an adjacent hash-pinned CPU worker and SCRIBE_TRANSCRIBE_CPP_GGUF pointing to the catalog Base English model"]
+    fn auto_manual_cpu_worker_reuses_unqualified_model() {
+        assert!(option_env!("SCRIBE_BUNDLED_WORKER_SHA256").is_some());
+        let path = required_fixture_path("SCRIBE_TRANSCRIBE_CPP_GGUF");
+        let id = ModelId::new(crate::model_catalog::BUNDLED_BASE_MODEL_ID);
+        let manifest =
+            crate::model_catalog::runtime_artifact_manifest_for_path(&id, &path).unwrap();
+        let policy = AutoQualificationPolicy::embedded_current_platform().unwrap();
+        assert!(!policy.has_model_evidence(manifest.sha256));
+        let artifact = RuntimeArtifact::Gguf(RuntimeModel {
+            id,
+            path,
+            format: manifest.format,
+            expected_size_bytes: manifest.size_bytes,
+            expected_sha256: manifest.sha256.to_owned(),
+        });
+        let registry = InferenceWorkerRegistry::for_current_build();
+        for warm in [false, true] {
+            let load = registry
+                .load(artifact.clone(), AccelerationPreference::Auto)
+                .unwrap();
+            assert_eq!(load.diagnostics.warm_reused, warm);
+            let resolved = load.diagnostics.resolved_acceleration;
+            assert_eq!(resolved.resolved, ComputeDevice::Cpu);
+            let selection = resolved.selection.unwrap();
+            assert_eq!(selection.reason, BackendSelectionReason::AutoCpuFallback);
+            assert!(selection.fallback_history.is_empty());
+        }
+        registry.shutdown().unwrap();
     }
 
     #[test]

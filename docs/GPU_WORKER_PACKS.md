@@ -133,6 +133,26 @@ currently has `mode: default_deny` and zero entries, so it is an explicit
 release-safe CPU default rather than an implicit promise that every discovered
 GPU is suitable for Auto.
 
+On Windows x64, Auto first looks for the exact GGUF digest in the embedded
+policy for this platform. Without a match, Auto reports that no GPU backend
+qualifies for the model and uses the CPU route. This decision keeps a matching
+CPU worker warm and skips the pack catalog, inventory hashes, and epoch ledger.
+It neither observes nor advances pack epochs. Explicit GPU requests and Auto
+requests with a matching model still use normal verified discovery, including
+the epoch check on catalog cache hits.
+
+To check warm reuse manually on Windows x64, build the CPU worker with
+`inference-worker`, then build the desktop test binary with
+`SCRIBE_BUNDLED_WORKER_SHA256` set to that worker's lowercase digest. Use the
+same build revision for both. Place only the test binary and
+`scribe-inference-worker.exe` together in a fresh directory. Set
+`SCRIBE_TRANSCRIBE_CPP_GGUF` to the absolute path of the catalog's
+`whisper-base.en-Q8_0.gguf`. Run the test binary with
+`--ignored --exact onnx_worker::tests::auto_manual_cpu_worker_reuses_unqualified_model`
+and require one passing test. The first load must be cold and the second warm,
+both on CPU. No audio, GPU pack or installation is required. Remove the two
+staged files and the empty directory afterward.
+
 Before a provider is loaded, Auto compares a verified pack's backend, provider,
 ID/version/digest, security epoch, runtime ABI, and the requested GGUF digest
 with an entry. On battery or when power is unknown, at least one entry matching
