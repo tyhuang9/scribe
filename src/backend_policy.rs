@@ -520,6 +520,7 @@ pub(crate) enum BackendSkipReason {
     Quarantined,
     BatteryPolicy,
     UnknownPowerSource,
+    InsufficientAvailableMemory,
     NotAutoQualified,
     FallbackBound,
 }
@@ -535,6 +536,7 @@ impl BackendSkipReason {
             Self::Quarantined => "temporarily quarantined after a failure",
             Self::BatteryPolicy => "disabled by battery policy",
             Self::UnknownPowerSource => "disabled because the power state is unknown",
+            Self::InsufficientAvailableMemory => "available GPU memory is unknown or too low",
             Self::NotAutoQualified => "not qualified for Auto",
             Self::FallbackBound => "outside the bounded fallback limit",
         }
@@ -641,6 +643,10 @@ impl BackendSelection {
             Some(
                 "Auto selected CPU because the power source could not be verified, so discrete or unclassified GPUs are disabled."
                     .to_owned(),
+            )
+        } else if skipped.contains(&BackendSkipReason::InsufficientAvailableMemory) {
+            Some(
+                "Auto selected CPU because available GPU memory was unknown or too low.".to_owned(),
             )
         } else if skipped.contains(&BackendSkipReason::NotAutoQualified) {
             Some(
