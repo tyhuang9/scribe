@@ -10130,7 +10130,20 @@ fn discover_pack_launch_bindings_with_budget(
             ));
             continue;
         }
-        match probe.supervisor.verified_pack_bindings_before(deadline) {
+        let observed = probe.supervisor.verified_pack_bindings_before(deadline);
+        if probe.supervisor.retire().is_err() {
+            // An unretired provider may still hold GPU resources. Do not
+            // launch another probe or hand out even earlier bindings from
+            // this pass. Auto can still use its independent CPU route.
+            diagnostics.push(PackDiscoveryDiagnostic::pack(
+                PackDiscoveryIssue::ProviderProbeRejected,
+                &probe.pack_id,
+                probe.backend,
+            ));
+            return crate::gpu_worker_pack::ProductionPackRegistry::empty()
+                .with_diagnostics(diagnostics);
+        }
+        match observed {
             Ok(observed) => {
                 for binding in observed {
                     if binding.backend_target().driver_version.is_none() {
@@ -10149,13 +10162,6 @@ fn discover_pack_launch_bindings_with_budget(
                 &probe.pack_id,
                 probe.backend,
             )),
-        }
-        if probe.supervisor.retire().is_err() {
-            diagnostics.push(PackDiscoveryDiagnostic::pack(
-                PackDiscoveryIssue::ProviderProbeRejected,
-                &probe.pack_id,
-                probe.backend,
-            ));
         }
     }
     crate::gpu_worker_pack::ProductionPackRegistry::from_launch_bindings(bindings)
@@ -25625,6 +25631,94 @@ mod tests {
             let _ = self.supervisor.retire();
             self.process.running.store(false, Ordering::Release);
         }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn provider_discovery_discards_all_bindings_when_probe_retirement_fails() {
+        let [cuda, vulkan] = foreign_gpu_session_specs().map(foreign_signed_gpu_session_fixture);
+        let pending = |fixture: &ForeignGpuSessionFixture,
+                       supervisor: &InferenceWorkerSupervisor| {
+            let pack = fixture.context.lease.verified_pack();
+            PendingPackProbe {
+                pack_id: pack.pack_id.clone(),
+                backend: pack.backend,
+                supervisor: supervisor.clone(),
+            }
+        };
+        let install_bindings = |fixture: &ForeignGpuSessionFixture,
+                                worker: &RetirementFailureFixture| {
+            let mut state = worker.supervisor.transport.inner.state.lock().unwrap();
+            state.current.as_mut().unwrap().pack_bindings =
+                bind_pack_hello(&fixture.context, &fixture.capability).unwrap();
+        };
+        let discover = |failures| {
+            let first = RetirementFailureFixture::new(0);
+            install_bindings(&cuda, &first);
+            let second = RetirementFailureFixture::new(failures);
+            install_bindings(&vulkan, &second);
+            let later = Arc::new(TestLauncher::new([]));
+            let probes = vec![
+                pending(&cuda, &first.supervisor),
+                pending(&vulkan, &second.supervisor),
+                pending(&cuda, &inference_supervisor_with_launcher(later.clone())),
+            ];
+            let result = discover_pack_launch_bindings_with_budget(
+                probes,
+                Vec::new(),
+                GPU_PROVIDER_DISCOVERY_BUDGET,
+            );
+            assert!(!first.process.running.load(Ordering::Acquire));
+            assert_eq!(
+                second.process.termination_attempts.load(Ordering::Acquire),
+                1
+            );
+            (result, later.launch_attempts.load(Ordering::Acquire))
+        };
+
+        let (failed, later_attempts) = discover(1);
+        let failed_catalog = verified_gpu_route_catalog(failed, "retirement-failure".to_owned());
+        // A later pass with successful retirement can keep both valid devices
+        // even if a different provider simply fails to start.
+        let (recovered, recovery_attempts) = discover(0);
+        let recovered_count = recovered.into_bindings().len();
+        for fixture in [cuda, vulkan] {
+            let root = fixture.root.clone();
+            drop(fixture);
+            remove_foreign_gpu_session_fixture(root);
+        }
+        assert!(
+            failed_catalog.routes.is_empty(),
+            "no GPU can be dispatched while cleanup is uncertain"
+        );
+        assert!(failed_catalog.provider_probe_incomplete);
+        assert_eq!(later_attempts, 0);
+        assert_eq!(recovered_count, 2);
+        assert_eq!(recovery_attempts, 1);
+
+        let cpu = Arc::new(TestLauncher::new([TestMode::RuntimeLoad]));
+        let mut registry = InferenceWorkerRegistry::with_cpu_supervisor(
+            inference_supervisor_with_launcher(cpu.clone()),
+        );
+        registry.gpu_routes_for_testing = Some(failed_catalog);
+        let model = gguf_artifact_fixture("probe-retirement");
+        let strict = registry
+            .load(model.artifact.clone(), AccelerationPreference::Gpu)
+            .unwrap_err();
+        assert!(
+            matches!(strict.error, RuntimeError::WorkerUnavailable(message)
+            if message.contains("Vulkan") && message.contains("provider probe was rejected"))
+        );
+        assert_eq!(cpu.launch_attempts.load(Ordering::Acquire), 0);
+        let auto = registry
+            .load(model.artifact.clone(), AccelerationPreference::Auto)
+            .unwrap();
+        assert_eq!(
+            auto.diagnostics.resolved_acceleration.resolved,
+            ComputeDevice::Cpu
+        );
+        assert_eq!(cpu.launches.load(Ordering::Acquire), 1);
+        registry.shutdown().unwrap();
     }
 
     fn retirement_failure_route(

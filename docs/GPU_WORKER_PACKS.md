@@ -22,6 +22,11 @@ packs for publication.
 - Windows x64 discovers at most eight immutable packs and at most sixteen
   bounded devices per provider probe. It produces one opaque launch binding per
   stable device identity and sorts CUDA before Vulkan, then stable identity.
+  Each probe must retire successfully before discovery can use its results.
+  A retirement error stops the pass and discards all of its GPU candidates,
+  including earlier successes. Auto retains CPU fallback. Explicit GPU reports
+  the probe rejection. An ordinary probe failure with successful retirement
+  still allows other providers within the same discovery budget.
 - Explicit `GPU` tries at most four verified GPU routes, advances only after a
   pre-output provider/worker failure, and never falls back to CPU. Cancellation,
   invalid input, model corruption, decode/content failure, and partial output
