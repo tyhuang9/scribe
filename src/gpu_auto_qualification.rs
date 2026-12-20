@@ -282,6 +282,17 @@ impl AutoQualificationPolicy {
         format!("{:x}", Sha256::digest(canonical))
     }
 
+    /// A negative result rules out every pack. A match only permits discovery.
+    pub(crate) fn has_model_evidence(&self, model_digest: &str) -> bool {
+        std::env::consts::OS == self.document.target_os
+            && std::env::consts::ARCH == self.document.target_arch
+            && self
+                .document
+                .entries
+                .iter()
+                .any(|entry| entry.model_digest == model_digest)
+    }
+
     pub(crate) fn qualify_pack(
         &self,
         backend: BackendKind,
@@ -1054,6 +1065,24 @@ mod tests {
             ),
             QualificationDecision::Denied(QualificationDenial::InsufficientMemory)
         );
+    }
+
+    #[test]
+    fn model_evidence_requires_the_current_platform_and_exact_digest() {
+        let mut document = fixture_document();
+        document.target_os = std::env::consts::OS.to_owned();
+        document.target_arch = std::env::consts::ARCH.to_owned();
+        let mut policy = AutoQualificationPolicy { document };
+        policy.document.entries[0].model_digest = "a".repeat(64);
+        assert!(!policy.has_model_evidence(MODEL_DIGEST));
+        policy.document.entries.push(fixture_entry());
+        assert!(policy.has_model_evidence(MODEL_DIGEST));
+        assert!(!policy.has_model_evidence(&MODEL_DIGEST[..63]));
+        policy.document.target_arch = "other".to_owned();
+        assert!(!policy.has_model_evidence(MODEL_DIGEST));
+        policy.document.target_arch = std::env::consts::ARCH.to_owned();
+        policy.document.target_os = "other".to_owned();
+        assert!(!policy.has_model_evidence(MODEL_DIGEST));
     }
 
     #[test]
