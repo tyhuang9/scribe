@@ -103,6 +103,31 @@
             "sha256": "ce6b50c2d8e6704b671ec116e52ce9d2fbc1d20dd28c5b895b5421adddf94ebb"
           }
         }
+      },
+      {
+        "profile_id": "msvc-14.44.35230-hosted",
+        "tools": {
+          "cl": {
+            "filename": "cl.exe",
+            "file_version": "19.44.35230.0",
+            "sha256": "e87e78b3ef6580b75aebda843f8a22e874612d9f766344046551399f898eb226"
+          },
+          "link": {
+            "filename": "link.exe",
+            "file_version": "14.44.35230.0",
+            "sha256": "49a5df25c3182a22684375b1d62a025016deffccea247894fe5ca2c85610c6a6"
+          },
+          "lib": {
+            "filename": "lib.exe",
+            "file_version": "14.44.35230.0",
+            "sha256": "69317eda3d44fd723b959c87d5a3b0617e3b7be70b02ff3f51ec45288ec559d2"
+          },
+          "nmake": {
+            "filename": "nmake.exe",
+            "file_version": "14.44.35230.0",
+            "sha256": "f54573f6570c8c8831f3e4d2375fccb35590759c9684b5ae38074f5e91610aee"
+          }
+        }
       }
     ],
     "cmake_version": "4.4.2",
