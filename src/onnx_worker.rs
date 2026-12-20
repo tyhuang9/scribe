@@ -7990,6 +7990,18 @@ struct RuntimeObservationStart {
     availability_before: WorkerMemoryAvailability,
 }
 
+/// Validate once before discovery or dispatch, including any pre-output retries.
+#[derive(Clone, Copy)]
+struct BatchAudio<'a>(&'a PreparedAudio);
+
+impl<'a> BatchAudio<'a> {
+    fn validate(audio: &'a PreparedAudio) -> Result<Self, RuntimeError> {
+        validate_cumulative_pcm_samples(&audio.samples)
+            .map_err(|error| RuntimeError::Engine(error.to_string()))?;
+        Ok(Self(audio))
+    }
+}
+
 struct CorrelatedRuntimeExecution {
     execution: RuntimeExecution,
     #[cfg(all(windows, feature = "windows-gpu-capture-observation"))]
@@ -8270,6 +8282,7 @@ impl InferenceWorkerSupervisor {
             .unwrap_or(false)
     }
 
+    #[cfg(test)]
     pub(crate) fn load(
         &self,
         artifact: RuntimeArtifact,
@@ -8344,36 +8357,15 @@ impl InferenceWorkerSupervisor {
         }
     }
 
-    pub(crate) fn transcribe(
-        &self,
-        artifact: RuntimeArtifact,
-        preference: AccelerationPreference,
-        audio: &PreparedAudio,
-        options: TranscriptionOptions,
-        cancellation_snapshot: u64,
-        cancellation_generation: &std::sync::atomic::AtomicU64,
-    ) -> Result<RuntimeExecution, RuntimeError> {
-        self.transcribe_correlated(
-            artifact,
-            preference,
-            audio,
-            options,
-            cancellation_snapshot,
-            cancellation_generation,
-            None,
-        )
-        .map(|result| result.execution)
-    }
-
     #[allow(
         clippy::too_many_arguments,
-        reason = "the private adapter preserves the existing transcription call contract and adds only an exact-generation observation guard"
+        reason = "the private adapter preserves the transcription contract and pins the admitted worker generation"
     )]
     fn transcribe_correlated(
         &self,
         artifact: RuntimeArtifact,
         preference: AccelerationPreference,
-        audio: &PreparedAudio,
+        BatchAudio(audio): BatchAudio<'_>,
         options: TranscriptionOptions,
         cancellation_snapshot: u64,
         cancellation_generation: &std::sync::atomic::AtomicU64,
@@ -8385,8 +8377,6 @@ impl InferenceWorkerSupervisor {
                 "transcription request was cancelled before inference dispatch".to_owned(),
             ));
         }
-        validate_cumulative_pcm_samples(&audio.samples)
-            .map_err(|error| RuntimeError::Engine(error.to_string()))?;
         let context = self
             .transport
             .generation_context_for(expected_generation)
@@ -8394,7 +8384,7 @@ impl InferenceWorkerSupervisor {
         let generation = context.generation;
         if expected_generation.is_some_and(|expected| expected != generation) {
             return Err(RuntimeError::WorkerUnavailable(
-                "runtime observation worker generation changed before batch begin".to_owned(),
+                "inference worker generation changed before batch begin".to_owned(),
             ));
         }
         let artifact: WireRuntimeArtifact = artifact.into();
@@ -8557,6 +8547,7 @@ impl InferenceWorkerSupervisor {
                 ));
             }
         };
+        let audio = BatchAudio::validate(audio)?;
         let started = self.begin_runtime_observation(&model_sha256, expected_generation)?;
         started
             .before
@@ -8655,14 +8646,19 @@ impl InferenceWorkerSupervisor {
         }
     }
 
-    pub(crate) fn health(
+    fn health_on_generation(
         &self,
         artifact: RuntimeArtifact,
         preference: AccelerationPreference,
+        expected_generation: Option<u64>,
     ) -> Result<(), RuntimeError> {
-        self.load(artifact, preference)?;
+        self.load_on_generation(artifact, preference, expected_generation)?;
         let id = self.next_id();
-        self.transport.health(id, id).map_err(worker_unavailable)
+        match expected_generation {
+            Some(generation) => self.transport.health_on_generation(generation, id, id),
+            None => self.transport.health(id, id),
+        }
+        .map_err(worker_unavailable)
     }
 
     pub(crate) fn unload(&self) -> Result<(), RuntimeError> {
@@ -9431,7 +9427,90 @@ struct InferenceWorkerRoute {
     target: Option<BackendTarget>,
     health_key: Option<HealthKey>,
     consume_retry_bypass: bool,
-    auto_evidence_id: Option<String>,
+    auto_admission: Option<AutoAdmission>,
+}
+
+#[derive(Clone)]
+enum AutoAdmission {
+    Qualified {
+        evidence_id: String,
+        minimum_available_memory_bytes: u64,
+    },
+    #[cfg(test)]
+    Simulated(&'static str),
+}
+
+impl AutoAdmission {
+    fn evidence_id(&self) -> &str {
+        match self {
+            Self::Qualified { evidence_id, .. } => evidence_id,
+            #[cfg(test)]
+            Self::Simulated(id) => id,
+        }
+    }
+}
+
+enum RouteDispatch<T> {
+    Completed(T),
+    Skipped(Box<SkippedBackend>),
+}
+
+impl InferenceWorkerRoute {
+    /// The discovery process and the selected inference process have distinct
+    /// Hellos. Check the latter before sending a model path or any audio, and
+    /// bind the operation to that exact generation even if it exits meanwhile.
+    fn dispatch<T>(
+        &self,
+        requested: AccelerationPreference,
+        operation: impl FnOnce(Option<u64>) -> Result<T, RuntimeError>,
+    ) -> Result<RouteDispatch<T>, RuntimeError> {
+        if requested != AccelerationPreference::Auto || !self.provider.is_gpu() {
+            return operation(None).map(RouteDispatch::Completed);
+        }
+        let minimum = match self.auto_admission.as_ref() {
+            Some(AutoAdmission::Qualified {
+                minimum_available_memory_bytes,
+                ..
+            }) => *minimum_available_memory_bytes,
+            #[cfg(test)]
+            Some(AutoAdmission::Simulated(_)) => {
+                return operation(None).map(RouteDispatch::Completed);
+            }
+            None => {
+                return Err(RuntimeError::WorkerUnavailable(
+                    "Auto GPU route lacks qualification evidence".to_owned(),
+                ));
+            }
+        };
+        let context = self
+            .supervisor
+            .transport
+            .generation_context()
+            .map_err(worker_unavailable)?;
+        let [binding] = context.pack_bindings.as_slice() else {
+            return Err(RuntimeError::WorkerUnavailable(
+                "Auto GPU worker lacks a unique authenticated device".to_owned(),
+            ));
+        };
+        let target = binding.backend_target();
+        if !self.target.as_ref().is_some_and(|expected| {
+            expected.has_same_runtime_identity(&target)
+                && expected.vendor == target.vendor
+                && expected.device_class == target.device_class
+                && expected.memory_total_bytes == target.memory_total_bytes
+        }) {
+            return Err(RuntimeError::WorkerUnavailable(
+                "Auto GPU worker differs from the qualified device".to_owned(),
+            ));
+        }
+        if target.memory_available_bytes < minimum {
+            return Ok(RouteDispatch::Skipped(Box::new(SkippedBackend {
+                target,
+                reason: BackendSkipReason::InsufficientAvailableMemory,
+            })));
+        }
+        operation(Some(context.generation)).map(RouteDispatch::Completed)
+    }
 }
 
 #[derive(Debug)]
@@ -10836,7 +10915,7 @@ fn verified_gpu_route_catalog(
                 target: Some(target),
                 health_key: None,
                 consume_retry_bypass: false,
-                auto_evidence_id: None,
+                auto_admission: None,
             }
         })
         .filter(|route| route.provider.is_gpu())
@@ -10905,9 +10984,15 @@ fn auto_qualified_gpu_route_catalog_with_admission(
         };
         let qualification = policy.qualify_target(target, model_digest);
         match qualification {
-            QualificationDecision::Approved { evidence_id } => {
+            QualificationDecision::Approved {
+                evidence_id,
+                minimum_available_memory_bytes,
+            } => {
                 let mut qualified = route.clone();
-                qualified.auto_evidence_id = Some(evidence_id);
+                qualified.auto_admission = Some(AutoAdmission::Qualified {
+                    evidence_id,
+                    minimum_available_memory_bytes,
+                });
                 qualified_routes.push(qualified);
             }
             denied @ QualificationDecision::Denied(reason) => {
@@ -10925,7 +11010,11 @@ fn auto_qualified_gpu_route_catalog_with_admission(
                 qualification_diagnostic.get_or_insert_with(|| denied.diagnostic());
                 catalog.skipped_targets.push(SkippedBackend {
                     target: target.clone(),
-                    reason: BackendSkipReason::NotAutoQualified,
+                    reason: if reason == QualificationDenial::InsufficientAvailableMemory {
+                        BackendSkipReason::InsufficientAvailableMemory
+                    } else {
+                        BackendSkipReason::NotAutoQualified
+                    },
                 });
             }
         }
@@ -11299,7 +11388,7 @@ impl InferenceWorkerRegistry {
                 target: Some(BackendTarget::cpu()),
                 health_key: None,
                 consume_retry_bypass: false,
-                auto_evidence_id: None,
+                auto_admission: None,
             }]),
             gpu_routes: Arc::new(Mutex::new(GpuRouteCatalogCache::default())),
             auto_gpu_routes: Arc::new(Mutex::new(GpuRouteCatalogCache::default())),
@@ -11330,7 +11419,7 @@ impl InferenceWorkerRegistry {
                 target: Some(BackendTarget::cpu()),
                 health_key: None,
                 consume_retry_bypass: false,
-                auto_evidence_id: None,
+                auto_admission: None,
             }]),
             gpu_routes: Arc::new(Mutex::new(GpuRouteCatalogCache::default())),
             auto_gpu_routes: Arc::new(Mutex::new(GpuRouteCatalogCache::default())),
@@ -11358,7 +11447,7 @@ impl InferenceWorkerRegistry {
                 target: Some(BackendTarget::cpu()),
                 health_key: None,
                 consume_retry_bypass: false,
-                auto_evidence_id: None,
+                auto_admission: None,
             }]),
             gpu_routes: Arc::new(Mutex::new(GpuRouteCatalogCache::default())),
             auto_gpu_routes: Arc::new(Mutex::new(GpuRouteCatalogCache::default())),
@@ -11634,6 +11723,37 @@ impl InferenceWorkerRegistry {
         Ok(())
     }
 
+    fn retire_memory_denied_route(
+        &self,
+        route: &InferenceWorkerRoute,
+        plan: &InferenceWorkerRoutePlan,
+    ) -> Result<(), RuntimeError> {
+        self.retire_failed_route(route)?;
+        // A later GPU winner clears this short denial when it becomes the
+        // warm owner. If CPU wins, avoid rediscovering the same low-memory
+        // device on every request. Never write a health failure for pressure.
+        if let (Some(catalog), Some(power_source)) =
+            (&plan.auto_live_admission, plan.selection_power_source)
+            && let Ok(mut cache) = self.auto_gpu_routes.lock()
+        {
+            cache.record_auto_admission_backoff(
+                &catalog.discovery_fingerprint,
+                AutoAdmissionWitness {
+                    power_source,
+                    available_memory_denied: true,
+                    power_policy_denied: false,
+                },
+                Some(
+                    QualificationDenial::InsufficientAvailableMemory
+                        .diagnostic()
+                        .to_owned(),
+                ),
+                Instant::now(),
+            );
+        }
+        Ok(())
+    }
+
     fn auto_gpu_route_plan(
         &self,
         catalog: VerifiedGpuRouteCatalog,
@@ -11716,6 +11836,7 @@ impl InferenceWorkerRegistry {
                     }
                 };
                 plan.selection_power_source = Some(PowerSource::Ac);
+                plan.auto_live_admission = Some(catalog.clone());
                 reserve_auto_cpu_fallback(&mut plan, &self.routes);
                 return Ok(plan);
             }
@@ -12263,7 +12384,7 @@ impl InferenceWorkerRegistry {
         fallback_history: &[BackendFallback],
         skipped_targets: &[SkippedBackend],
     ) {
-        let target = if requested == AccelerationPreference::Gpu {
+        let target = if route.provider.is_gpu() {
             // The catalog can outlive a provider enumeration. Reconciliation
             // restores the actual launch's remapped index and volatile facts;
             // do not replace them with the earlier probe's target.
@@ -12308,9 +12429,12 @@ impl InferenceWorkerRegistry {
             skipped_targets: skipped_targets.to_vec(),
         });
         if requested == AccelerationPreference::Auto
-            && let Some(evidence_id) = route.auto_evidence_id.as_deref()
+            && let Some(admission) = &route.auto_admission
         {
-            let evidence = format!("Auto qualification selected release evidence {evidence_id}");
+            let evidence = format!(
+                "Auto qualification selected release evidence {}",
+                admission.evidence_id()
+            );
             append_pack_diagnostic(
                 &mut diagnostics.resolved_acceleration,
                 Some(evidence.as_str()),
@@ -12408,11 +12532,19 @@ impl InferenceWorkerRegistry {
                 }
                 Err(RoutePreparationError::Fatal(error)) => return Err(error.into()),
             }
-            match route.supervisor.load(
-                artifact.clone(),
-                Self::worker_preference_for_route(route, preference),
-            ) {
-                Ok(mut execution) => {
+            match route.dispatch(preference, |generation| {
+                route.supervisor.load_on_generation(
+                    artifact.clone(),
+                    Self::worker_preference_for_route(route, preference),
+                    generation,
+                )
+            }) {
+                Ok(RouteDispatch::Skipped(skipped)) => {
+                    self.retire_memory_denied_route(route, &plan)?;
+                    execution_skipped_targets.push(*skipped);
+                    continue;
+                }
+                Ok(RouteDispatch::Completed(mut execution)) => {
                     if preference == AccelerationPreference::Auto
                         && let Some(catalog) = plan.auto_live_admission.as_ref()
                     {
@@ -12536,6 +12668,17 @@ impl InferenceWorkerRegistry {
         cancellation_generation: &std::sync::atomic::AtomicU64,
     ) -> Result<RuntimeExecution, RuntimeRequestFailure> {
         let _route_execution = self.lock_route_execution()?;
+        let check_cancelled = || {
+            if cancellation_generation.load(Ordering::Acquire) != cancellation_snapshot {
+                return Err(RuntimeError::Cancelled(
+                    "transcription request was cancelled before inference dispatch".to_owned(),
+                ));
+            }
+            Ok(())
+        };
+        check_cancelled()?;
+        let audio = BatchAudio::validate(audio)?;
+        check_cancelled()?;
         let mut last_retryable = None;
         let mut fallback_history = Vec::new();
         let mut attempted = false;
@@ -12552,6 +12695,7 @@ impl InferenceWorkerRegistry {
             .take(MAX_INFERENCE_ROUTE_ATTEMPTS)
             .enumerate()
         {
+            check_cancelled()?;
             if plan
                 .health
                 .as_ref()
@@ -12592,15 +12736,28 @@ impl InferenceWorkerRegistry {
                 }
                 Err(RoutePreparationError::Fatal(error)) => return Err(error.into()),
             }
-            match route.supervisor.transcribe(
-                artifact.clone(),
-                Self::worker_preference_for_route(route, preference),
-                audio,
-                options.clone(),
-                cancellation_snapshot,
-                cancellation_generation,
-            ) {
-                Ok(mut execution) => {
+            if let Err(error) = check_cancelled() {
+                self.retire_failed_route(route)?;
+                return Err(error.into());
+            }
+            match route.dispatch(preference, |generation| {
+                route.supervisor.transcribe_correlated(
+                    artifact.clone(),
+                    Self::worker_preference_for_route(route, preference),
+                    audio,
+                    options.clone(),
+                    cancellation_snapshot,
+                    cancellation_generation,
+                    generation,
+                )
+            }) {
+                Ok(RouteDispatch::Skipped(skipped)) => {
+                    self.retire_memory_denied_route(route, &plan)?;
+                    execution_skipped_targets.push(*skipped);
+                    continue;
+                }
+                Ok(RouteDispatch::Completed(batch)) => {
+                    let mut execution = batch.execution;
                     if preference == AccelerationPreference::Auto
                         && let Some(catalog) = plan.auto_live_admission.as_ref()
                     {
@@ -12892,11 +13049,18 @@ impl InferenceWorkerRegistry {
                     }
                 }
             }
-            match route.supervisor.health(
-                artifact.clone(),
-                Self::worker_preference_for_route(route, preference),
-            ) {
-                Ok(()) => {
+            match route.dispatch(preference, |generation| {
+                route.supervisor.health_on_generation(
+                    artifact.clone(),
+                    Self::worker_preference_for_route(route, preference),
+                    generation,
+                )
+            }) {
+                Ok(RouteDispatch::Skipped(_)) => {
+                    self.retire_memory_denied_route(route, &plan)?;
+                    continue;
+                }
+                Ok(RouteDispatch::Completed(())) => {
                     if preference == AccelerationPreference::Auto
                         && let Some(catalog) = plan.auto_live_admission.as_ref()
                     {
@@ -19862,7 +20026,7 @@ mod tests {
             target: Some(target),
             health_key: None,
             consume_retry_bypass: false,
-            auto_evidence_id: None,
+            auto_admission: Some(AutoAdmission::Simulated("fixture")),
         }
     }
 
@@ -22848,7 +23012,7 @@ mod tests {
                 target: Some(target.clone()),
                 health_key: None,
                 consume_retry_bypass: false,
-                auto_evidence_id: None,
+                auto_admission: None,
             };
             let gpu_routes = Arc::new(vec![gpu_route]);
             let cpu_launcher = Arc::new(TestLauncher::new([]));
@@ -22865,7 +23029,7 @@ mod tests {
                     target: Some(BackendTarget::cpu()),
                     health_key: None,
                     consume_retry_bypass: false,
-                    auto_evidence_id: None,
+                    auto_admission: None,
                 }]),
                 gpu_routes: Arc::new(Mutex::new(GpuRouteCatalogCache::default())),
                 auto_gpu_routes: Arc::new(Mutex::new(GpuRouteCatalogCache::default())),
@@ -23006,7 +23170,7 @@ mod tests {
             target: Some(target),
             health_key: None,
             consume_retry_bypass: false,
-            auto_evidence_id: None,
+            auto_admission: None,
         };
         let gpu_routes = Arc::new(vec![route]);
         InferenceWorkerRegistry {
@@ -23436,6 +23600,304 @@ mod tests {
         );
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn auto_selected_worker_memory_is_checked_before_model_audio_and_health() {
+        for spec in foreign_gpu_session_specs() {
+            let fixture = foreign_signed_gpu_session_fixture(spec);
+            let root = fixture.root.clone();
+            let model = gguf_artifact_fixture("auto-selected-memory");
+            let RuntimeArtifact::Gguf(gguf) = &model.artifact else {
+                unreachable!()
+            };
+            let probe =
+                bind_pack_hello(&fixture.context, &fixture.capability).unwrap()[0].backend_target();
+            let policy = fixture_auto_policy(&probe, &gguf.expected_sha256, "memory-floor");
+            let mut observations = Vec::new();
+            for operation in ["load", "transcribe", "health"] {
+                let mut capability = fixture.capability.clone();
+                capability.devices[0].memory_available_bytes = if operation == "load" {
+                    0
+                } else {
+                    probe.memory_available_bytes - 1
+                };
+                let (tx, rx) = channel();
+                let launcher = Arc::new(
+                    TestLauncher::new([TestMode::CompatibilityPack {
+                        local: Box::new(fixture.local.clone()),
+                        capability,
+                        mutation: CompatibilityPackMutation::None,
+                        post_response: Some(tx),
+                    }])
+                    .with_pack_launch(fixture.context.clone()),
+                );
+                let mut route = verified_gpu_route(probe.backend, "fixture", "fixture", 'a');
+                route.target = Some(probe.clone());
+                route.supervisor = inference_supervisor_with_launcher(launcher.clone());
+                let cpu = Arc::new(TestLauncher::new([if operation == "transcribe" {
+                    let mut diagnostics = diagnostics_with_typed_backend_selection();
+                    diagnostics.resolved_acceleration.resolved = ComputeDevice::Cpu;
+                    diagnostics.resolved_acceleration.selection = None;
+                    TestMode::RuntimeDiagnostics(Box::new(diagnostics))
+                } else {
+                    TestMode::RuntimeLoad
+                }]));
+                let mut registry = InferenceWorkerRegistry::with_cpu_supervisor(
+                    inference_supervisor_with_launcher(cpu.clone()),
+                );
+                registry.gpu_routes_for_testing = Some(auto_qualified_gpu_route_catalog(
+                    verified_gpu_catalog(vec![route]),
+                    &policy,
+                    &gguf.expected_sha256,
+                    PowerSource::Ac,
+                ));
+                let health_path = model.root.join(format!("health-{operation}.json"));
+                registry.gpu_health_path = Some(Arc::new(health_path.clone()));
+                let (key, witnesses) = pending_health_identity(&registry, &model.artifact);
+                let cache = HealthCache::open(&health_path, witnesses, &GPU_HEALTH_CLOCK);
+                let auto = AccelerationPreference::Auto;
+                let artifact = model.artifact.clone();
+                let diagnostics = match operation {
+                    "load" => Some(registry.load(artifact, auto).unwrap().diagnostics),
+                    "transcribe" => Some(
+                        registry
+                            .transcribe(
+                                artifact,
+                                auto,
+                                &PreparedAudio::from_captured_mono(vec![0.1], 16_000, 1, 1)
+                                    .unwrap(),
+                                TranscriptionOptions::default(),
+                                0,
+                                &AtomicU64::new(0),
+                            )
+                            .unwrap()
+                            .diagnostics,
+                    ),
+                    _ => {
+                        registry.health(artifact, auto).unwrap();
+                        None
+                    }
+                };
+                assert_eq!(launcher.launches.load(Ordering::Acquire), 1);
+                assert_eq!(cpu.launches.load(Ordering::Acquire), 1);
+                let received = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                let mut auto_cache = registry.auto_gpu_routes.lock().unwrap();
+                let backoff = auto_cache.auto_admission_backoff.as_ref().unwrap();
+                let before_expiry = backoff.retry_not_before - Duration::from_millis(1);
+                assert!(matches!(
+                    auto_cache.auto_live_admission_lookup("test-catalog", None, PowerSource::Ac, before_expiry),
+                    GpuRouteCatalogLookup::Backoff(Some(message)) if message.contains("memory")
+                ));
+                assert!(matches!(
+                    auto_cache.auto_live_admission_lookup(
+                        "test-catalog",
+                        None,
+                        PowerSource::Battery,
+                        before_expiry
+                    ),
+                    GpuRouteCatalogLookup::Probe
+                ));
+                drop(auto_cache);
+                observations.push((
+                    received.is_none(),
+                    cache.decision(&key) == HealthDecision::Available,
+                    diagnostics.map(|d| d.resolved_acceleration.selection.unwrap()),
+                ));
+                registry.shutdown().unwrap();
+            }
+            drop(fixture);
+            remove_foreign_gpu_session_fixture(root);
+            for (no_command, healthy, selection) in observations {
+                assert!(
+                    no_command,
+                    "low-memory worker received a command after Hello"
+                );
+                assert!(
+                    healthy,
+                    "temporary memory pressure must not quarantine the device"
+                );
+                if let Some(selection) = selection {
+                    assert_eq!(selection.target.backend, BackendKind::Cpu);
+                    assert!(selection.fallback_history.is_empty());
+                    assert_eq!(selection.skipped_targets.len(), 1);
+                    assert_eq!(
+                        selection.skipped_targets[0].reason,
+                        BackendSkipReason::InsufficientAvailableMemory
+                    );
+                    assert!(
+                        selection.skipped_targets[0].target.memory_available_bytes
+                            < probe.memory_available_bytes
+                    );
+                    assert!(selection.auto_cpu_diagnostic().unwrap().contains("memory"));
+                }
+            }
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn auto_selected_worker_memory_accepts_the_floor_only_for_the_bound_generation() {
+        for spec in foreign_gpu_session_specs() {
+            let fixture = foreign_signed_gpu_session_fixture(spec);
+            let root = fixture.root.clone();
+            let probe =
+                bind_pack_hello(&fixture.context, &fixture.capability).unwrap()[0].backend_target();
+            let mut threshold = probe.clone();
+            threshold.memory_available_bytes -= 4096;
+            let model = gguf_artifact_fixture("auto-generation-floor");
+            let RuntimeArtifact::Gguf(gguf) = &model.artifact else {
+                unreachable!()
+            };
+            let policy = fixture_auto_policy(&threshold, &gguf.expected_sha256, "memory-floor");
+            let modes = [threshold.memory_available_bytes, 0].map(|available| {
+                let mut capability = fixture.capability.clone();
+                capability.devices[0].memory_available_bytes = available;
+                capability.devices[0].process_index = 7;
+                TestMode::CompatibilityPack {
+                    local: Box::new(fixture.local.clone()),
+                    capability,
+                    mutation: CompatibilityPackMutation::None,
+                    post_response: None,
+                }
+            });
+            let launcher =
+                Arc::new(TestLauncher::new(modes).with_pack_launch(fixture.context.clone()));
+            let mut route = verified_gpu_route(probe.backend, "fixture", "fixture", 'a');
+            route.target = Some(probe.clone());
+            route.supervisor = inference_supervisor_with_launcher(launcher.clone());
+            let catalog = auto_qualified_gpu_route_catalog(
+                verified_gpu_catalog(vec![route]),
+                &policy,
+                &gguf.expected_sha256,
+                PowerSource::Ac,
+            );
+            let route = &catalog.routes[0];
+            let transport = &route.supervisor.transport;
+            let auto = AccelerationPreference::Auto;
+            let gpu = AccelerationPreference::Gpu;
+            let mut unqualified = route.clone();
+            unqualified.auto_admission = None;
+            assert!(matches!(
+                unqualified.dispatch::<()>(auto, |_| panic!("missing qualification")),
+                Err(RuntimeError::WorkerUnavailable(_))
+            ));
+            assert_eq!(launcher.launch_attempts.load(Ordering::Acquire), 0);
+            drop(unqualified);
+            let operation = |generation: Option<u64>| {
+                let generation = generation.expect("Auto must pin the worker generation");
+                transport
+                    .health_on_generation(generation, 51, 51)
+                    .map_err(worker_unavailable)?;
+                Ok(generation)
+            };
+            let RouteDispatch::Completed(first) = route.dispatch(auto, operation).unwrap() else {
+                panic!("memory exactly at the evidence floor must be admitted");
+            };
+            let mut diagnostics: NativeRuntimeDiagnostics =
+                diagnostics_with_child_gpu_context(probe).into();
+            InferenceWorkerSupervisor::reconcile_verified_pack_diagnostics(
+                &transport
+                    .generation_context_exact(first)
+                    .unwrap()
+                    .pack_bindings,
+                &mut diagnostics.resolved_acceleration,
+            )
+            .unwrap();
+            InferenceWorkerRegistry::project_route_diagnostics(
+                &mut diagnostics,
+                route,
+                auto,
+                PowerSource::Ac,
+                vec![],
+                &[],
+                &[],
+            );
+            let selected = diagnostics.resolved_acceleration.selection.unwrap().target;
+            assert_eq!(
+                selected.memory_available_bytes,
+                threshold.memory_available_bytes
+            );
+            assert_eq!(selected.process_index, Some(7));
+            assert!(
+                diagnostics
+                    .resolved_acceleration
+                    .diagnostic
+                    .unwrap()
+                    .contains("memory-floor")
+            );
+
+            let mut changed = route.clone();
+            changed.target.as_mut().unwrap().driver_version = None;
+            assert!(matches!(
+                changed.dispatch::<()>(auto, |_| panic!("different driver")),
+                Err(RuntimeError::WorkerUnavailable(_))
+            ));
+            drop(changed);
+            route.supervisor.retire().unwrap();
+            assert!(
+                route
+                    .supervisor
+                    .load_on_generation(model.artifact.clone(), gpu, Some(first))
+                    .is_err()
+            );
+            assert_eq!(launcher.launches.load(Ordering::Acquire), 1);
+            assert!(matches!(
+                route.dispatch::<()>(auto, |_| panic!(
+                    "replacement worker has no known free memory"
+                )),
+                Ok(RouteDispatch::Skipped(_))
+            ));
+            assert!(matches!(
+                route.dispatch(gpu, |generation| {
+                    assert!(generation.is_none());
+                    let current = transport.generation_context().map_err(worker_unavailable)?;
+                    assert_ne!(current.generation, first);
+                    assert_eq!(
+                        current.pack_bindings[0]
+                            .backend_target()
+                            .memory_available_bytes,
+                        0
+                    );
+                    Ok(())
+                }),
+                Ok(RouteDispatch::Completed(()))
+            ));
+            assert_eq!(launcher.launches.load(Ordering::Acquire), 2);
+            route.supervisor.retire().unwrap();
+            drop(catalog);
+            drop(launcher);
+            drop(fixture);
+            remove_foreign_gpu_session_fixture(root);
+        }
+    }
+
+    #[test]
+    fn auto_selected_worker_memory_rejects_cancelled_or_invalid_audio_before_launch() {
+        let gpu = Arc::new(TestLauncher::new([]));
+        let cpu = Arc::new(TestLauncher::new([]));
+        let (registry, _) = explicit_retry_registry(gpu.clone(), cpu.clone());
+        let model = gguf_artifact_fixture("auto-batch-admission");
+        let mut audio = PreparedAudio::from_captured_mono(vec![0.1], 16_000, 1, 1).unwrap();
+        let attempt = |audio: &PreparedAudio, snapshot| {
+            registry
+                .transcribe(
+                    model.artifact.clone(),
+                    AccelerationPreference::Auto,
+                    audio,
+                    TranscriptionOptions::default(),
+                    snapshot,
+                    &AtomicU64::new(1),
+                )
+                .expect_err("request must fail before worker selection")
+                .error
+        };
+        assert!(matches!(attempt(&audio, 0), RuntimeError::Cancelled(_)));
+        audio.samples[0] = f32::NAN;
+        assert!(matches!(attempt(&audio, 1), RuntimeError::Engine(_)));
+        assert_eq!(gpu.launch_attempts.load(Ordering::Acquire), 0);
+        assert_eq!(cpu.launch_attempts.load(Ordering::Acquire), 0);
+    }
+
     #[test]
     fn auto_gpu_oom_falls_back_to_cpu_and_invalidates_the_cached_binding() {
         let gpu_launcher = Arc::new(TestLauncher::new([TestMode::RuntimeFailureOnLoad(
@@ -23449,7 +23911,7 @@ mod tests {
             'a',
         );
         gpu_route.supervisor = inference_supervisor_with_launcher(Arc::clone(&gpu_launcher));
-        gpu_route.auto_evidence_id = Some("failed-cuda-evidence".to_owned());
+        gpu_route.auto_admission = Some(AutoAdmission::Simulated("failed-cuda-evidence"));
         let catalog = verified_gpu_catalog(vec![gpu_route]);
 
         let mut registry = InferenceWorkerRegistry::with_cpu_supervisor(
@@ -23784,7 +24246,7 @@ mod tests {
             'a',
         );
         first.supervisor = inference_supervisor_with_launcher(Arc::clone(&first_launcher));
-        first.auto_evidence_id = Some("failed-cuda-evidence".to_owned());
+        first.auto_admission = Some(AutoAdmission::Simulated("failed-cuda-evidence"));
         let mut second = verified_gpu_route(
             BackendKind::Vulkan,
             "native:pci:0000:02:00.0",
@@ -23792,7 +24254,7 @@ mod tests {
             'b',
         );
         second.supervisor = inference_supervisor_with_launcher(Arc::clone(&second_launcher));
-        second.auto_evidence_id = Some("winning-vulkan-evidence".to_owned());
+        second.auto_admission = Some(AutoAdmission::Simulated("winning-vulkan-evidence"));
         let skipped_target = verified_gpu_route(
             BackendKind::Vulkan,
             "native:pci:0000:03:00.0",
@@ -24080,6 +24542,10 @@ mod tests {
         );
         assert!(qualified.catalog.routes.is_empty());
         assert_eq!(
+            qualified.catalog.skipped_targets[0].reason,
+            BackendSkipReason::InsufficientAvailableMemory
+        );
+        assert_eq!(
             qualified.volatile_admission_witness,
             Some(AutoAdmissionWitness {
                 power_source: PowerSource::Ac,
@@ -24208,7 +24674,7 @@ mod tests {
             "windows-display:32.0.16.1088",
             'a',
         );
-        route.auto_evidence_id = Some("not-selected-through-auto".to_owned());
+        route.auto_admission = Some(AutoAdmission::Simulated("not-selected-through-auto"));
         let other_target = verified_gpu_route(
             BackendKind::Vulkan,
             "native:pci:0000:02:00.0",
@@ -24892,7 +25358,7 @@ mod tests {
             }),
             health_key: None,
             consume_retry_bypass: false,
-            auto_evidence_id: None,
+            auto_admission: None,
         }
     }
 
@@ -25284,7 +25750,7 @@ mod tests {
             target: Some(backend_target(backend, identity, Some(0))),
             health_key: None,
             consume_retry_bypass: false,
-            auto_evidence_id: None,
+            auto_admission: None,
         };
         let cpu = route(
             WorkerProvider::Cpu,
@@ -25361,7 +25827,7 @@ mod tests {
             target: Some(BackendTarget::cpu()),
             health_key: None,
             consume_retry_bypass: false,
-            auto_evidence_id: None,
+            auto_admission: None,
         };
         let registry = InferenceWorkerRegistry {
             routes: Arc::new(vec![route(first.clone()), route(second.clone())]),
@@ -25525,7 +25991,7 @@ mod tests {
             target: Some(backend_target(BackendKind::Vulkan, identity, Some(0))),
             health_key: None,
             consume_retry_bypass: false,
-            auto_evidence_id: None,
+            auto_admission: None,
         };
         let gpu_routes = Arc::new(vec![
             route(first.clone(), "native:pci:0000:01:00.0"),
@@ -25544,7 +26010,7 @@ mod tests {
                 target: Some(BackendTarget::cpu()),
                 health_key: None,
                 consume_retry_bypass: false,
-                auto_evidence_id: None,
+                auto_admission: None,
             }]),
             gpu_routes: Arc::new(Mutex::new(GpuRouteCatalogCache::default())),
             auto_gpu_routes: Arc::new(Mutex::new(GpuRouteCatalogCache::default())),
@@ -25605,13 +26071,14 @@ mod tests {
             PreparedAudio::from_captured_mono(vec![0.1], PREPARED_SAMPLE_RATE, 1, 1).unwrap();
         let cancellation = std::sync::atomic::AtomicU64::new(2);
         assert!(matches!(
-            supervisor.transcribe(
+            supervisor.transcribe_correlated(
                 artifact,
                 AccelerationPreference::Cpu,
-                &audio,
+                BatchAudio::validate(&audio).unwrap(),
                 TranscriptionOptions::default(),
                 1,
                 &cancellation,
+                None,
             ),
             Err(RuntimeError::Cancelled(_))
         ));

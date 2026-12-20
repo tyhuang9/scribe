@@ -167,11 +167,16 @@ while collecting capability metadata; it does not promise to avoid all driver
 initialization on those adapters. After the challenge-bound Hello, Auto performs
 a second exact comparison of vendor, device class, and
 driver identity while enforcing the entry's minimum total-memory and minimum
-available-memory thresholds. `minimum_available_memory_bytes` is a
-cold/provider-start admission threshold checked against a fresh bounded Hello:
-zero means unavailable and a value above total is rejected. Its successful
-admission catalog may be reused only while the exact same live warm worker owns
-the route. Warm reuse deliberately does not compare post-load free memory,
+available-memory thresholds. Auto checks `minimum_available_memory_bytes`
+during discovery and again in the selected inference worker's authenticated
+Hello. Zero means unavailable and a value above total is rejected. If free
+memory falls below the evidence minimum, Scribe retires that worker before
+sending a model path or audio and tries the next candidate without quarantining
+the device. Load, transcription and health checks stay bound to the admitted
+worker generation. A replacement must pass its own handshake. Diagnostics use
+the selected worker's device index and pre-load memory. The admission catalog
+may be reused only while the exact same live warm worker owns the route.
+Warm reuse deliberately does not compare post-load free memory,
 because the admitted model itself consumes it. Every cold, changed, or retired
 GPU route requires a fresh Hello before Auto can attempt it. Runtime OOM,
 device-loss, and private-protocol failures invalidate and retire the route.

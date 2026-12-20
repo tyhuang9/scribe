@@ -123,7 +123,10 @@ impl QualificationDenial {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum QualificationDecision {
-    Approved { evidence_id: String },
+    Approved {
+        evidence_id: String,
+        minimum_available_memory_bytes: u64,
+    },
     Denied(QualificationDenial),
 }
 
@@ -134,7 +137,7 @@ impl QualificationDecision {
 
     pub(crate) fn diagnostic(&self) -> String {
         match self {
-            Self::Approved { evidence_id } => {
+            Self::Approved { evidence_id, .. } => {
                 format!("Auto GPU qualification matched release evidence {evidence_id}")
             }
             Self::Denied(reason) => reason.diagnostic().to_owned(),
@@ -346,7 +349,7 @@ impl AutoQualificationPolicy {
                 QualificationDenial::ManifestNotForCurrentPlatform,
             );
         }
-        let Some(_entry) = self
+        let Some(entry) = self
             .document
             .entries
             .iter()
@@ -355,7 +358,8 @@ impl AutoQualificationPolicy {
             return QualificationDecision::Denied(QualificationDenial::NoMatchingPackEvidence);
         };
         QualificationDecision::Approved {
-            evidence_id: _entry.evidence.id.clone(),
+            evidence_id: entry.evidence.id.clone(),
+            minimum_available_memory_bytes: entry.minimum_available_memory_bytes,
         }
     }
 
@@ -434,6 +438,7 @@ impl AutoQualificationPolicy {
         };
         QualificationDecision::Approved {
             evidence_id: entry.evidence.id.clone(),
+            minimum_available_memory_bytes: entry.minimum_available_memory_bytes,
         }
     }
 
