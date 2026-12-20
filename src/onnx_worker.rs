@@ -2541,6 +2541,24 @@ fn resolve_vulkan_provider_identity(
     vulkan_catalog.claim(display_name, device_class, vendor)
 }
 
+/// Resolve the standalone native timing test's device without synthesizing
+/// worker Hello state or accepting a process index from the test harness.
+#[cfg(test)]
+#[cfg(all(windows, feature = "vulkan-acceleration"))]
+pub(crate) fn vulkan_test_device_identity(
+    native_id: Option<&str>,
+    target: &BackendTarget,
+) -> Result<(String, String)> {
+    resolve_vulkan_provider_identity(
+        native_id.map(str::trim),
+        &target.display_name,
+        target.device_class,
+        target.vendor,
+        &PackDriverCatalog::discover()?,
+        &mut VulkanDeviceCatalog::discover(true)?,
+    )
+}
+
 #[cfg(all(windows, any(feature = "inference-worker", test)))]
 fn normalize_gpu_display_name(value: &str) -> Option<String> {
     let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");

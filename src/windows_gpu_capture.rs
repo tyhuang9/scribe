@@ -20,13 +20,14 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ, MoveFileExW,
 };
 
 use crate::backend_policy::PowerSource;
-use crate::benchmark::inputs::{MAX_WAV_BYTES, hash_file, validate_campaign_wav};
+use crate::benchmark::inputs::{
+    MAX_WAV_BYTES, hash_file, normalized_transcript_sha256, validate_campaign_wav,
+};
 use crate::model_catalog::ArtifactFormat;
 use crate::onnx_worker::{
     CaptureFrozenInputs, CaptureObservationWorker, CapturePackPin, CaptureWorkerPin,
@@ -529,8 +530,7 @@ fn build_worker_report(
         power_source_after,
         elapsed_ms,
     } = measurements;
-    let normalized = normalize_transcript(&execution.transcript.text);
-    let normalized_transcript_sha256 = format!("{:x}", Sha256::digest(normalized.as_bytes()));
+    let normalized_transcript_sha256 = normalized_transcript_sha256(&execution.transcript.text);
     let video_memory = match (gpu, telemetry.video_memory) {
         (true, Some(VideoMemorySummary { local, non_local })) => {
             VideoMemoryReport::Available { local, non_local }
@@ -610,14 +610,6 @@ fn validate_provider_memory_report(
         }
     }
     Ok(())
-}
-
-fn normalize_transcript(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1005,6 +997,8 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Seek};
+
+    use sha2::{Digest, Sha256};
 
     use super::*;
 
@@ -1601,8 +1595,10 @@ mod tests {
 
     #[test]
     fn capture_observation_normalization_hashes_without_retaining_transcript() {
-        assert_eq!(normalize_transcript("  Hello\nWORLD  "), "hello world");
-        assert_eq!(normalize_transcript("hello world"), "hello world");
+        let expected = format!("{:x}", Sha256::digest(b"hello world"));
+        assert_eq!(normalized_transcript_sha256("  Hello\nWORLD  "), expected);
+        assert_eq!(normalized_transcript_sha256("hello world"), expected);
+        assert_ne!(normalized_transcript_sha256("hello, world"), expected);
     }
 
     #[test]

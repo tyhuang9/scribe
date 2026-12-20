@@ -37,7 +37,16 @@ pub(crate) fn hash_file(file: &mut File, expected_size: u64) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-pub(super) fn prepare_campaign_audio<R: Read + Seek>(
+pub(crate) fn normalized_transcript_sha256(value: &str) -> String {
+    let normalized = value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    format!("{:x}", Sha256::digest(normalized.as_bytes()))
+}
+
+pub(crate) fn prepare_campaign_audio<R: Read + Seek>(
     reader: &mut R,
     size_bytes: u64,
 ) -> Result<PreparedAudio> {

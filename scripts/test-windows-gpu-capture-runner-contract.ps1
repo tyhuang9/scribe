@@ -63,6 +63,7 @@ $expectedCaptureFilters = @(
     'onnx_worker::tests::capture_observation',
     'onnx_worker::tests::vulkan_hello_memory',
     'embedded_runtime::tests::provider_memory_observation',
+    'embedded_runtime::tests::vulkan_stage_timing_',
     'embedded_runtime::tests::retained_gguf',
     'runtime_router::tests::retained_gguf',
     'architecture_guard::windows_gpu_capture',
@@ -79,7 +80,17 @@ $actualCaptureFilters = @(Get-LoopFilterLiterals -Loop $captureTestLoops[0])
 $actualProviderFilters = @(Get-LoopFilterLiterals -Loop $providerTestLoops[0])
 if (($actualCaptureFilters -join "`0") -cne ($expectedCaptureFilters -join "`0") -or
     ($actualProviderFilters -join "`0") -cne ($expectedProviderFilters -join "`0")) {
-    throw 'Capture runner changed its exact canonical Hello-memory test commands.'
+    throw 'Capture runner changed its canonical observation test commands.'
+}
+$vulkanSelection = @($ast.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.CommandAst] -and
+        $node.GetCommandName() -ceq 'Invoke-CaptureTests' -and
+        $node.CommandElements[-1].Extent.Text -ceq "'embedded_runtime::tests::vulkan_profile::vulkan_stage_selection_'"
+}, $true))
+if ($vulkanSelection.Count -ne 1 -or $vulkanSelection[0].CommandElements.Count -ne 3 -or
+    $vulkanSelection[0].CommandElements[1].Extent.Text -cne '"ui-harness,$providerFeature"') {
+    throw 'Expected the Vulkan stage selection test in the provider configuration.'
 }
 $definitions = foreach ($name in @('Invoke-CaptureCargo', 'Invoke-CaptureTests')) {
     $functions = @($ast.FindAll({

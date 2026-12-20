@@ -19,9 +19,10 @@ use std::os::windows::fs::OpenOptionsExt as _;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
-use super::inputs::{MAX_WAV_BYTES, hash_file, prepare_campaign_audio};
+use super::inputs::{
+    MAX_WAV_BYTES, hash_file, normalized_transcript_sha256, prepare_campaign_audio,
+};
 use crate::config::AppConfig;
 use crate::prepared_audio::PreparedAudio;
 use crate::transcription::{
@@ -520,15 +521,6 @@ fn runtime_identity(resolved: &ResolvedAcceleration) -> Result<RuntimeIdentity> 
             runtime_abi: pack.runtime_abi,
         }),
     })
-}
-
-fn normalized_transcript_sha256(value: &str) -> String {
-    let normalized = value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    format!("{:x}", Sha256::digest(normalized.as_bytes()))
 }
 
 fn parse_command(args: &[OsString]) -> Result<CommandOptions> {

@@ -642,6 +642,49 @@ and
 APIs. Their endpoint results do not establish a resolved native inference-thread
 count, which remains unavailable.
 
+## Investigate the first Vulkan request on Windows
+
+Use this ignored Rust test only for supervised development on a trusted machine.
+It times the native Whisper Tiny session in a separate test process. It does
+not exercise worker authentication, IPC or the app's end-to-end path. Keep
+the original campaign and all of its cold samples for the release comparison.
+
+1. With the reviewed Windows build environment, CPU worker pin and Vulkan SDK,
+   build `cargo test --locked --offline --release --bin local-transcriber --features vulkan-acceleration --no-run`.
+   Copy only that test executable and the reviewed policy `vulkan-1.dll` into
+   a private directory. Before launch check the executable against the build
+   output and the DLL's size and SHA-256 against
+   `native/vulkan-policy-loader/source-manifest.json`. The loader can be mapped
+   before Rust starts. Never substitute the SDK DLL.
+2. Launch by absolute path with the worker environment allowlist
+   (`SystemRoot`, `WINDIR`, `TEMP`, `TMP`, `USERPROFILE`, `LOCALAPPDATA` and
+   `APPDATA`), the system working directory,
+   `VK_LOADER_LAYERS_DISABLE=~all~`, and these child-only variables. Prefix
+   every name below with `SCRIBE_VULKAN_STAGE_`. Use lowercase hex digests.
+   - Set `DEVICE` and `DRIVER_SHA256` from one authenticated Vulkan probe
+     record's stable device identity and driver identity digest.
+   - Set `MODEL` to the absolute path of the catalogued Tiny English GGUF
+     and `WAV` to a short public single-utterance WAV. Pin the original bytes
+     with `WAV_SHA256`. Supply `TRANSCRIPT_SHA256` from the corresponding CPU
+     reference with campaign whitespace and case normalization, including
+     all punctuation.
+3. Pass exactly `embedded_runtime::tests::vulkan_profile::whisper_first_and_retained_stages --exact --ignored --nocapture --test-threads=1`.
+   The test requires a dedicated process because it changes DLL search
+   policy and silences the native transcriber log sink.
+   Bound the child lifetime, drain both streams privately and require exit
+   zero, one passing test and one `SCRIBE_VULKAN_STAGES` record. Discard raw
+   native logs and remove temporary copies after inspection.
+
+The test resolves the current device index, checks the loaded model's GPU
+and driver again and checks both transcripts before printing any timings.
+`load_us` covers model and session creation. Each `run_us` brackets a native
+run on that session. The native counters describe mel extraction, first-chunk
+encoding and subsequent decoding/finalization. Unavailable counters are
+`null`. The counters need not sum to wall time, cannot isolate shader
+compilation and can include later chunks in the decode interval. A fresh
+process can still share driver caches with earlier processes. These samples
+cannot qualify a pack or change Auto selection.
+
 ## Compare a completed campaign offline
 
 The collector can finish successfully even when every GPU transcript differs
@@ -786,7 +829,7 @@ native capture launch,
 native telemetry, paired campaigns,
 strict probe CLI, authenticated probe stages/privacy/cleanup, supervisor
 observation controls/leases, authenticated Vulkan Hello memory projection,
-provider-memory snapshots, retained GGUF native/runtime boundaries, capture
+provider-memory snapshots, Vulkan stage timing validation, retained GGUF native/runtime boundaries, capture
 architecture guards and probe architecture guards.
 Collector-affinity fixtures exercise exact affinity-only job limits, native-call
 failures, topology/effective-mask drift, actual nested worker membership and
@@ -835,7 +878,9 @@ For a provider-enabled worker check, use the same command with
 reviewed backend SDK and compiler. This additionally checks the independent
 worker, strictly lints all targets in the provider-enabled test configuration,
 and runs the deterministic worker-observation/provider test groups in that
-configuration. It never enables a GPU provider on the collector.
+configuration. The Vulkan option also checks deterministic device remapping
+for the stage test. The hardware test stays ignored in both modes. The
+collector never enables a GPU provider.
 `-ScriptOnly` rejects a simultaneous provider check rather than silently
 skipping it. The command does not install or authenticate a toolchain itself;
 toolchain provenance remains a separate prerequisite.

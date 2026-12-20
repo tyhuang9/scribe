@@ -1332,6 +1332,253 @@ mod tests {
     use super::*;
     use crate::transcription::PreviewDecodeOptions;
 
+    // Test binary only. Native stage times belong to the returned transcript
+    // and are deliberately discarded by the ordinary application adapter.
+    #[derive(Debug, serde::Serialize)]
+    struct WhisperStages {
+        run_us: u64,
+        mel_us: Option<u64>,
+        encode_us: Option<u64>,
+        decode_us: Option<u64>,
+    }
+
+    fn whisper_stages(
+        elapsed: std::time::Duration,
+        timings: transcribe_cpp::Timings,
+        text: &str,
+        expected: &str,
+    ) -> Result<WhisperStages> {
+        use crate::benchmark::inputs::normalized_transcript_sha256;
+        anyhow::ensure!(
+            !text.trim().is_empty() && normalized_transcript_sha256(text) == expected,
+            "reference transcript mismatch"
+        );
+        let run_us = u64::try_from(elapsed.as_micros())?;
+        // The wrapper uses zero for an unavailable counter. These are
+        // observations, not necessarily an additive partition of run_us.
+        let micros = |ms: f32| -> Result<Option<u64>> {
+            if ms == 0.0 {
+                return Ok(None);
+            }
+            let us = (f64::from(ms) * 1000.0).round();
+            anyhow::ensure!(
+                us.is_finite() && us >= 1.0 && us <= run_us as f64 + 1.0,
+                "invalid native timing"
+            );
+            Ok(Some(us as u64))
+        };
+        Ok(WhisperStages {
+            run_us,
+            mel_us: micros(timings.mel_ms)?,
+            encode_us: micros(timings.encode_ms)?,
+            decode_us: micros(timings.decode_ms)?,
+        })
+    }
+
+    #[test]
+    fn vulkan_stage_timing_preserves_unknowns_and_fails_closed_on_unreliable_results() {
+        use crate::benchmark::inputs::normalized_transcript_sha256;
+        use transcribe_cpp::Timings;
+
+        let expected = normalized_transcript_sha256("hello, world");
+        let elapsed = std::time::Duration::from_millis(15);
+        let timings = Timings {
+            load_ms: 99.0,
+            mel_ms: 0.0,
+            encode_ms: 3.125,
+            decode_ms: 9.75,
+        };
+        let sample = whisper_stages(elapsed, timings, " HELLO,\nworld ", &expected).unwrap();
+        assert_eq!(
+            serde_json::to_value(sample).unwrap(),
+            serde_json::json!({"run_us":15000, "mel_us":null, "encode_us":3125, "decode_us":9750})
+        );
+        for encode_ms in [-1.0, f32::INFINITY, f32::NAN, 16.0] {
+            assert!(
+                whisper_stages(
+                    elapsed,
+                    Timings {
+                        encode_ms,
+                        ..timings
+                    },
+                    "hello, world",
+                    &expected
+                )
+                .is_err()
+            );
+        }
+        assert!(whisper_stages(elapsed, timings, "hello world", &expected).is_err());
+        assert!(whisper_stages(elapsed, timings, " ", &normalized_transcript_sha256("")).is_err());
+    }
+
+    #[cfg(all(windows, feature = "vulkan-acceleration"))]
+    mod vulkan_profile {
+        use super::*;
+        use crate::benchmark::inputs::{MAX_WAV_BYTES, hash_file, prepare_campaign_audio};
+        use crate::gpu_worker_pack::manifest::{
+            is_link_or_reparse, open_regular_no_follow, reject_hardlink,
+        };
+        use anyhow::ensure;
+        use sha2::{Digest, Sha256};
+        use std::fs::File;
+
+        fn input(path: &Path, max: u64, digest: &str) -> Result<(File, u64)> {
+            ensure!(path.is_absolute(), "absolute path required");
+            for ancestor in path.ancestors() {
+                ensure!(
+                    !is_link_or_reparse(&ancestor.symlink_metadata()?),
+                    "unexpected link"
+                );
+            }
+            let mut file = open_regular_no_follow(path)?;
+            let metadata = file.metadata()?;
+            reject_hardlink(&file, &metadata, path)?;
+            let size = metadata.len();
+            ensure!(
+                size > 0 && size <= max && hash_file(&mut file, size)? == digest,
+                "fixture mismatch"
+            );
+            Ok((file, size))
+        }
+
+        fn identify(device: &Device) -> Result<(String, String)> {
+            let target = native_backend_candidate(device.clone())
+                .filter(|candidate| candidate.target.backend == BackendKind::Vulkan)
+                .ok_or_else(|| anyhow!("unexpected backend"))?
+                .target;
+            let (stable, driver) = crate::onnx_worker::vulkan_test_device_identity(
+                device.device_id.as_deref(),
+                &target,
+            )?;
+            Ok((stable, format!("{:x}", Sha256::digest(driver.as_bytes()))))
+        }
+
+        fn select_device(
+            devices: &[Device],
+            expected: &(String, String),
+            identity: impl Fn(&Device) -> Result<(String, String)>,
+        ) -> Result<i32> {
+            let mut selected = None;
+            let mut seen = std::collections::BTreeSet::new();
+            for device in devices
+                .iter()
+                .filter(|d| d.kind.eq_ignore_ascii_case("vulkan"))
+            {
+                let index = device
+                    .index
+                    .ok_or_else(|| anyhow!("missing device index"))?;
+                ensure!(seen.insert(index), "duplicate device index");
+                if &identity(device)? == expected {
+                    ensure!(selected.is_none(), "ambiguous GPU");
+                    selected = Some(i32::try_from(index)?);
+                }
+            }
+            selected.ok_or_else(|| anyhow!("GPU or driver changed"))
+        }
+
+        #[test]
+        fn vulkan_stage_selection_remaps_only_an_exact_unambiguous_device_and_driver() {
+            let mut first = device(DeviceType::Igpu, "a", "a");
+            first.index = Some(7);
+            let mut second = device(DeviceType::Gpu, "b", "b");
+            second.index = Some(2);
+            let expected = ("a".to_owned(), "driver".to_owned());
+            let identify = |d: &Device| Ok((d.name.clone(), "driver".to_owned()));
+            let mut devices = [second, first];
+            assert_eq!(select_device(&devices, &expected, identify).unwrap(), 7);
+            devices[1].index = Some(3);
+            assert_eq!(select_device(&devices, &expected, identify).unwrap(), 3);
+            assert!(select_device(&devices, &("a".into(), "new".into()), identify).is_err());
+            devices[0].index = Some(3);
+            assert!(select_device(&devices, &expected, identify).is_err());
+            devices[0].index = Some(4);
+            devices[0].name = "a".into();
+            assert!(select_device(&devices, &expected, identify).is_err());
+        }
+
+        fn profile() -> Result<serde_json::Value> {
+            // DLL search and native logging are process-wide. Require a
+            // standalone test invocation before changing either of them.
+            let invocation = [
+                "embedded_runtime::tests::vulkan_profile::whisper_first_and_retained_stages",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ];
+            let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+            ensure!(
+                args.len() == invocation.len()
+                    && invocation
+                        .iter()
+                        .all(|&flag| args.iter().any(|arg| arg == flag)),
+                "standalone test invocation required"
+            );
+            let required = |key: &str| std::env::var(format!("SCRIBE_VULKAN_STAGE_{key}"));
+            let expected = (required("DEVICE")?, required("DRIVER_SHA256")?);
+            let reference = required("TRANSCRIPT_SHA256")?;
+            let path = PathBuf::from(required("MODEL")?);
+            let artifact = crate::model_catalog::runtime_artifact_manifest_for_path(
+                &crate::transcription::ModelId::new("whisper_cpp_tiny_en"),
+                &path,
+            )
+            .ok_or_else(|| anyhow!("unknown Whisper Tiny fixture"))?;
+            let (_model_guard, size) = input(&path, artifact.size_bytes, artifact.sha256)?;
+            ensure!(size == artifact.size_bytes, "wrong model size");
+            let (mut wav, size) = input(
+                Path::new(&required("WAV")?),
+                MAX_WAV_BYTES,
+                &required("WAV_SHA256")?,
+            )?;
+            let audio = prepare_campaign_audio(&mut wav, size)?;
+
+            crate::onnx_worker::harden_windows_dll_search()?;
+            crate::windows_vulkan_loader::validate_fixed_layer_disable(
+                std::env::var_os("VK_LOADER_LAYERS_DISABLE").as_deref(),
+            )?;
+            crate::windows_vulkan_loader::bootstrap_mapped_policy_loader()?;
+            transcribe_cpp::disable_logging();
+            EmbeddedRuntime::ensure_backends()?;
+            let gpu_device = select_device(&transcribe_cpp::devices(), &expected, identify)?;
+            let started = Instant::now();
+            let model = Model::load_with(
+                &path,
+                &ModelOptions {
+                    backend: Backend::Vulkan,
+                    gpu_device,
+                },
+            )?;
+            let mut session = model.session()?;
+            let load_us = u64::try_from(started.elapsed().as_micros())?;
+            // The pinned native API treats index zero as "first of kind".
+            // Check the device owning the weights independently, including
+            // when the provider omits an index on the post-load query.
+            let actual = model.device()?;
+            ensure!(
+                observed_backend_kind(&model.backend(), &actual) == Some(BackendKind::Vulkan)
+                    && identify(&actual)? == expected,
+                "wrong loaded GPU"
+            );
+            let options = run_options(&TranscriptionOptions::default());
+            let mut measure = || -> Result<WhisperStages> {
+                let started = Instant::now();
+                let result = session.run(&audio.samples, &options)?;
+                whisper_stages(started.elapsed(), result.timings, &result.text, &reference)
+            };
+            let first = measure()?;
+            let retained = measure()?;
+            Ok(serde_json::json!({"load_us":load_us, "first":first, "retained":retained}))
+        }
+
+        #[test]
+        #[ignore = "supervised Windows Vulkan Whisper Tiny fixture with a pinned adjacent loader"]
+        fn whisper_first_and_retained_stages() {
+            let report =
+                profile().unwrap_or_else(|_| panic!("Windows Vulkan stage diagnostic rejected"));
+            println!("SCRIBE_VULKAN_STAGES {report}");
+        }
+    }
+
     fn retained_gguf_audio() -> PreparedAudio {
         PreparedAudio::from_captured_mono(vec![0.0], PREPARED_SAMPLE_RATE, 1, 1).unwrap()
     }
