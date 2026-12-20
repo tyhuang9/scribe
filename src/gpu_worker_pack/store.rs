@@ -310,6 +310,13 @@ impl ExclusiveFileLock {
     }
 }
 
+/// Read-only inspection uses the same no-create chain as installation, without
+/// opening any activation, lock or security-epoch state.
+#[allow(dead_code, reason = "used by the isolated worker-pack authoring tool")]
+pub(crate) fn pin_existing_pack_source(path: &Path) -> Result<PinnedPackRoot, PackStoreError> {
+    AnchoredDirectory::open_root(path)?.verifier_lease()
+}
+
 impl<'a> PackStore<'a> {
     pub(crate) fn new(
         workers_root: impl Into<PathBuf>,

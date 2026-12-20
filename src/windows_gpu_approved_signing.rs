@@ -195,9 +195,9 @@ struct ReleaseIdentity<'a> {
     worker_abi_version: u16,
 }
 
-struct WorkerOriginIdentity {
-    app_build: String,
-    worker_build: String,
+pub(crate) struct WorkerOriginIdentity {
+    pub(crate) app_build: String,
+    pub(crate) worker_build: String,
 }
 
 struct ValidatedSet {
@@ -323,13 +323,12 @@ fn verify_signed_windows_set_with_trust(
     let handoff_bytes = serde_json::to_vec(&handoff)?;
     validate_handoff(&handoff, &approval, &handoff_bytes)?;
 
-    for ((inspected, approved), rule) in
-        receipt.packs.iter().zip(&approval.packs).zip(&policy.packs)
-    {
+    // validate_approval checked the exact roots and backend order copied
+    // from this receipt. Keep just one source of pack identity below.
+    for (inspected, rule) in receipt.packs.iter().zip(&policy.packs) {
         verify_signed_pack(
             signed_root,
             inspected,
-            approved,
             rule,
             &policy,
             trust,
@@ -471,7 +470,7 @@ fn validate_set(
     })
 }
 
-fn validate_policy(policy: &WindowsSigningPolicy, trust: &dyn TrustRoot) -> Result<()> {
+pub(crate) fn validate_policy(policy: &WindowsSigningPolicy, trust: &dyn TrustRoot) -> Result<()> {
     if policy.schema_version != CONTROL_SCHEMA_VERSION {
         bail!("unsupported Windows signing policy schema");
     }
@@ -544,6 +543,19 @@ fn validate_worker_origin(
     policy: &WindowsSigningPolicy,
     worker_source_revision: &str,
 ) -> Result<WorkerOriginIdentity> {
+    let origin = expected_worker_origin(policy, worker_source_revision)?;
+    if receipt.source_revision != worker_source_revision {
+        bail!(
+            "signed pack set is not bound to this verifier's compiled release identity or expected worker source"
+        );
+    }
+    Ok(origin)
+}
+
+pub(crate) fn expected_worker_origin(
+    policy: &WindowsSigningPolicy,
+    worker_source_revision: &str,
+) -> Result<WorkerOriginIdentity> {
     validate_revision(worker_source_revision, "expected worker source revision")?;
     let app_build = format!(
         "local-transcriber@{}#{}",
@@ -555,11 +567,6 @@ fn validate_worker_origin(
     );
     validate_build_identity(&app_build, "expected worker-origin app build")?;
     validate_build_identity(&worker_build, "expected worker-origin worker build")?;
-    if receipt.source_revision != worker_source_revision {
-        bail!(
-            "signed pack set is not bound to this verifier's compiled release identity or expected worker source"
-        );
-    }
     Ok(WorkerOriginIdentity {
         app_build,
         worker_build,
@@ -831,7 +838,6 @@ fn validate_signed_root(root: &Path) -> Result<()> {
 fn verify_signed_pack(
     signed_root: &Path,
     inspected: &InspectedPack,
-    approved: &ApprovedPack,
     rule: &PolicyPack,
     policy: &WindowsSigningPolicy,
     trust: &dyn TrustRoot,
@@ -854,10 +860,10 @@ fn verify_signed_pack(
             allowed_backends: &allowed_backends,
         },
     );
-    let pack_root = signed_root.join(&approved.pack_root);
+    let pack_root = signed_root.join(&inspected.pack_root);
     let verified = verifier
         .verify(&pack_root)
-        .with_context(|| format!("{} signed pack failed full verification", approved.backend))?;
+        .with_context(|| format!("{} signed pack failed full verification", inspected.backend))?;
 
     let signature_bytes = read_bounded_control(&pack_root.join(SIGNATURE_NAME), "pack signature")?;
     let signature: SignedPackSignature = serde_json::from_slice(&signature_bytes)

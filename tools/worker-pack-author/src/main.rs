@@ -26,6 +26,7 @@ mod onnx_worker {
 #[cfg(test)]
 #[path = "../../../build_support/windows_cuda_link.rs"]
 mod windows_cuda_link;
+mod windows_frozen;
 #[path = "../../../src/windows_gpu_approved_signing.rs"]
 mod windows_gpu_approved_signing;
 #[allow(
@@ -60,6 +61,7 @@ commands:\n\
   inspect-approved-windows-set --handoff-root <path> --approval <path> --policy <path>\n\
   sign-approved-windows-set --handoff-root <path> --approval <path> --policy <path> --output-root <path> (PKCS#8 v2 DER key on stdin)\n\
   verify-signed-windows-set --signed-root <path> --policy <path> --toolchain-manifest <path> [--worker-source-revision <40-lowercase-hex>]\n\
+  inspect-frozen-windows-pack --pack-root <absolute-path> --worker-source-revision <40-lowercase-hex> --expected-pack-digest <sha256>\n\
   verify-fixture --pack-root <path>\n\
   verify-production-linux --pack-root <path>\n\
   install-production-linux --pack-root <path> --packs-root <path> --state-root <path>\n\
@@ -85,6 +87,10 @@ fn run() -> Result<()> {
             bail!("help does not accept options\n{HELP_TEXT}");
         }
         println!("{HELP_TEXT}");
+        return Ok(());
+    }
+    if command == "inspect-frozen-windows-pack" {
+        println!("{}", windows_frozen::inspect(remaining)?);
         return Ok(());
     }
     let options = parse_options(remaining)?;

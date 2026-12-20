@@ -2227,20 +2227,19 @@ try {
     $env:SCRIBE_BUILD_REVISION = $revision
     $env:SCRIBE_BUNDLED_WORKER_SHA256 = $null
     $env:SCRIBE_BUILDING_WORKER = '1'
-    $cudaLinkTestList = Invoke-NativeProcess $cargo @(
-        'test', '--locked', '--offline',
-        '--manifest-path', (Join-Path $repositoryRoot 'tools\worker-pack-author\Cargo.toml'),
-        'windows_cuda_link::tests::', '--', '--list'
-    )
-    $cudaLinkTests = @($cudaLinkTestList.Stdout -split "`r?`n" | Where-Object {
-        $_ -match '^windows_cuda_link::tests::.+: test$'
-    })
-    Assert-True ($cudaLinkTests.Count -gt 0) 'Windows CUDA static-link helper tests were not discovered.'
-    $null = Invoke-NativeProcess $cargo @(
-        'test', '--locked', '--offline',
-        '--manifest-path', (Join-Path $repositoryRoot 'tools\worker-pack-author\Cargo.toml'),
-        'windows_cuda_link::tests::'
-    )
+    foreach ($suite in @('windows_cuda_link::tests::', 'windows_frozen::tests::')) {
+        $testArgs = @(
+            'test', '--locked', '--offline',
+            '--manifest-path', (Join-Path $repositoryRoot 'tools\worker-pack-author\Cargo.toml'),
+            $suite
+        )
+        $testList = Invoke-NativeProcess $cargo ($testArgs + @('--', '--list'))
+        $discovered = @($testList.Stdout -split "`r?`n" | Where-Object {
+            $_.StartsWith($suite, [StringComparison]::Ordinal) -and $_.EndsWith(': test')
+        })
+        Assert-True ($discovered.Count -gt 0) "No worker-pack tests discovered for $suite"
+        $null = Invoke-NativeProcess $cargo $testArgs
+    }
     $null = Invoke-NativeProcess $cargo @(
         'build', '--locked', '--offline',
         '--bin', 'scribe-worker-pack-tool',
@@ -2292,6 +2291,13 @@ try {
     ) 'Deterministic fixture signatures differ.'
     $verified = Invoke-NativeProcess $tool @('verify-fixture', '--pack-root', $first)
     Assert-True (($verified.Stdout | ConvertFrom-Json).pack_digest -ceq $firstDescriptor.pack_digest) 'Fixture verifier returned a mismatched digest.'
+    $review = Invoke-NativeProcess $tool @(
+        'inspect-frozen-windows-pack', '--pack-root', $first,
+        '--worker-source-revision', $revision, '--expected-pack-digest', $firstDescriptor.pack_digest
+    ) -AllowFailure
+    Assert-True ($review.ExitCode -eq 1 -and $review.Stdout.Length -eq 0 -and
+        $review.Stderr.Trim() -ceq 'Scribe worker-pack tool failed: signed pack verification failed'
+    ) 'Frozen pack inspection must reject fixture trust without exposing paths or emitting a proposal.'
 
     $cudaNoticeRoot = Join-Path $testRoot 'cuda-notices'
     New-FixturePayload $cudaNoticeRoot

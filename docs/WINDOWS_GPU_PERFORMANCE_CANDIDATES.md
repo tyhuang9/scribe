@@ -61,15 +61,14 @@ candidate-policy embedding and production acceptance remain later integration.
 
 The runtime now has a separate compile-time Windows-x64 compatibility map and a
 versioned, inference-only session handshake for exact frozen R workers. The
-checked-in map contains exactly three verified LOCAL diagnostic entries: the
-CPU worker and the CUDA and Vulkan worker packs. Unknown, old or mixed worker
-and pack identities remain denied. It is an admission mechanism only: it does
-not build, acquire, capture, qualify, sign, package, enable Auto for, or publish
-a candidate. Workers built before
-that handshake existed cannot gain support retroactively. Replacing or adding
-an exact tuple requires a separately reviewed source change. Integrating
-authenticated frozen inputs and an authorized policy into an exact production
-candidate installer remains later work.
+checked-in map lists exact LOCAL diagnostic CPU, CUDA and Vulkan identities.
+The [read-only inspection command](GPU_WORKER_PACKS.md#inspect-a-windows-gpu-worker-for-compatibility-review)
+checks a signed GPU pack before review. Unknown or mixed identities remain
+denied. This map grants no qualification, publication or Auto eligibility.
+Workers built before that handshake existed cannot gain support retroactively.
+Replacing or adding an exact tuple requires a separately reviewed source change.
+A production installer still requires authenticated frozen inputs and an
+authorized policy.
 
 The LOCAL frozen-worker assembly path may ask its already verified desktop M
 for a bounded compiled admission report before it packages or observes R. That
