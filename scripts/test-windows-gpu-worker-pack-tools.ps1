@@ -2227,7 +2227,7 @@ try {
     $env:SCRIBE_BUILD_REVISION = $revision
     $env:SCRIBE_BUNDLED_WORKER_SHA256 = $null
     $env:SCRIBE_BUILDING_WORKER = '1'
-    foreach ($suite in @('windows_cuda_link::tests::', 'windows_frozen::tests::')) {
+    foreach ($suite in @('windows_cuda_link::tests::', 'windows_frozen::tests::', 'manifest::tests::windows_payload_')) {
         $testArgs = @(
             'test', '--locked', '--offline',
             '--manifest-path', (Join-Path $repositoryRoot 'tools\worker-pack-author\Cargo.toml'),
