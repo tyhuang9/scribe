@@ -71,7 +71,7 @@ function Get-PhaseComparison([object[]]$Runs) {
     }
     $cpuMetrics = Get-TargetMetrics $cpu
     $gpuMetrics = Get-TargetMetrics $gpu
-    return [ordered]@{
+    $phase = [ordered]@{
         measured_pairs = $cpu.Count
         transcript_pair_mismatches = $mismatches
         cpu = $cpuMetrics
@@ -80,6 +80,23 @@ function Get-PhaseComparison([object[]]$Runs) {
             [bigint]$gpuMetrics.end_to_end_ms.p95 * 100 -le [bigint]$cpuMetrics.end_to_end_ms.p95 * 110
         )
     }
+    if ($Runs[0].phase -ceq 'cold') {
+        # Preserve acquisition order, including the first use of each backend.
+        # Project only public timing fields, never the full worker records.
+        $phase.requests = @(
+            foreach ($run in $Runs) {
+                [ordered]@{
+                    pair_index = $run.pair_index
+                    order_in_pair = $run.order_in_pair
+                    target = $run.target
+                    end_to_end_ms = $run.end_to_end_ms
+                    model_load_ms = $run.model_load_ms
+                    backend_ms = $run.backend_ms
+                }
+            }
+        )
+    }
+    return $phase
 }
 
 try {
@@ -106,7 +123,10 @@ try {
     Assert-WindowsLocalFrozenCampaignRecords $report $report.expected_power
     foreach ($run in $report.runs) {
         Assert-CampaignDigest $run.normalized_transcript_sha256
-        if ($run.backend_ms -gt $run.end_to_end_ms -or $run.end_to_end_ms -eq 0) {
+        # BeginBatch loads the model before decoding. Both intervals fit
+        # inside the request. Subtract validated nonnegative Int64s to avoid
+        # overflowing on fabricated durations near the signed limit.
+        if ($run.end_to_end_ms -eq 0 -or $run.backend_ms -gt ($run.end_to_end_ms - $run.model_load_ms)) {
             throw 'Invalid request timing.'
         }
     }

@@ -677,6 +677,16 @@ function Test-CampaignComparison {
         Assert-True ($summary.unsigned -and $summary.unqualified -and -not $summary.auto_eligible -and -not $summary.release_approved) 'Comparison granted authority'
         Assert-Equal $summary.cold.measured_pairs 5 'Cold measured count'
         Assert-Equal $summary.warm.measured_pairs 20 'Warm measured count'
+        Assert-True ($null -eq $summary.warm.PSObject.Properties['requests']) 'Warm requests escaped the cold timing breakdown'
+        Assert-Equal $summary.cold.requests.Count 10 'Cold request count'
+        for ($i = 0; $i -lt 10; $i++) {
+            $timing = $summary.cold.requests[$i]
+            $fields = @('pair_index', 'order_in_pair', 'target', 'end_to_end_ms', 'model_load_ms', 'backend_ms')
+            Assert-Equal ($timing.PSObject.Properties.Name -join ',') ($fields -join ',') 'Cold request fields'
+            foreach ($field in $fields) {
+                Assert-Equal $timing.$field $Report.runs[$i].$field "Cold request $i changed $field"
+            }
+        }
         return $summary
     }
 
@@ -698,6 +708,18 @@ function Test-CampaignComparison {
     $baseline.runs[2].end_to_end_ms = 111
     $result = Invoke-Comparison $baseline 2
     Assert-Equal ($result.differences -join ',') 'cold_gpu_p95_exceeded,warm_gpu_p95_exceeded' 'Independent cold and warm timing failures'
+
+    $firstUse = New-ComparisonFixture 'vulkan'
+    $firstUse.runs[1].end_to_end_ms = 240
+    $firstUse.runs[1].model_load_ms = 10
+    $firstUse.runs[1].backend_ms = 230
+    $firstUse.runs[2].backend_ms = 0
+    $firstUse.runs[2].model_load_ms = 0
+    $result = Invoke-Comparison $firstUse 2
+    Assert-Equal ($result.differences -join ',') 'cold_gpu_p95_exceeded' 'First request must count against the cold threshold'
+    Assert-Equal $result.cold.gpu.end_to_end_ms.p95 240 'First request lost from cold p95'
+    Assert-Equal $result.cold.gpu.backend_ms.p95 230 'First request lost from backend p95'
+    Assert-Equal $result.cold.gpu.end_to_end_ms.p50 110 'First request changed median rank'
 
     $large = New-ComparisonFixture
     foreach ($run in $large.runs) {
@@ -764,6 +786,9 @@ function Test-CampaignComparison {
         { param($r) $r.runs[10].measured = $true },
         { param($r) $r.runs[51].status = 'failed' },
         { param($r) $r.captures[0].digest_sha256 = 'a' * 64 },
+        { param($r) $r.runs[1].model_load_ms = 91 },
+        { param($r) $r.runs[10].model_load_ms = 99999 },
+        { param($r) $r.runs[9].model_load_ms = [int64]::MaxValue },
         { param($r) $r.runs[1].backend_ms = 111 }
     )) {
         $invalid = New-ComparisonFixture
