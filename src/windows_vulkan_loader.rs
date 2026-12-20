@@ -64,6 +64,12 @@ struct VerifiedVulkanLoader {
 
 static VERIFIED_VULKAN_LOADER: OnceLock<VerifiedVulkanLoader> = OnceLock::new();
 
+/// The signed sibling exists, but names a different build of the policy loader.
+/// Keep inventory, file reinspection and native launch errors distinct.
+#[derive(Debug, thiserror::Error)]
+#[error("Windows Vulkan pack policy-loader identity differs from the reviewed build")]
+pub(crate) struct SignedLoaderIdentityMismatch;
+
 /// Bind the desktop's launch decision to the exact policy-loader entry in the
 /// signed inventory. `VerifiedPackLease` keeps the already-verified payload
 /// handles alive after this immediate pre-launch recheck.
@@ -106,7 +112,7 @@ fn validated_signed_loader_entry<'a>(
     if entry.size_bytes != PINNED_VULKAN_LOADER_SIZE_BYTES
         || entry.sha256 != PINNED_VULKAN_LOADER_SHA256
     {
-        bail!("Windows Vulkan pack policy-loader identity differs from the reviewed build")
+        return Err(SignedLoaderIdentityMismatch.into());
     }
     Ok(entry)
 }
@@ -663,16 +669,20 @@ mod tests {
                 PINNED_VULKAN_LOADER_SIZE_BYTES,
                 &"0".repeat(64),
             ),
-            entry(
-                &format!("other/{PINNED_VULKAN_LOADER_FILENAME}"),
-                PINNED_VULKAN_LOADER_SIZE_BYTES,
-                PINNED_VULKAN_LOADER_SHA256,
-            ),
         ] {
-            assert!(
-                validated_signed_loader_entry("scribe-inference-worker.exe", &[changed]).is_err()
-            );
+            let error = validated_signed_loader_entry("scribe-inference-worker.exe", &[changed])
+                .unwrap_err();
+            assert!(error.is::<SignedLoaderIdentityMismatch>());
         }
+
+        let misplaced = entry(
+            &format!("other/{PINNED_VULKAN_LOADER_FILENAME}"),
+            PINNED_VULKAN_LOADER_SIZE_BYTES,
+            PINNED_VULKAN_LOADER_SHA256,
+        );
+        let error =
+            validated_signed_loader_entry("scribe-inference-worker.exe", &[misplaced]).unwrap_err();
+        assert!(!error.is::<SignedLoaderIdentityMismatch>());
 
         let duplicate = entry(
             PINNED_VULKAN_LOADER_FILENAME,
