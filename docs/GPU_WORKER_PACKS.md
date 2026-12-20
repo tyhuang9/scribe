@@ -309,6 +309,32 @@ epoch. Pack signatures, complete inventory verification, rollback floors,
 device reconciliation and the CPU worker's embedded SHA-256 anchor remain
 independently mandatory.
 
+### Inspect a Windows GPU worker for compatibility review
+
+Use the private worker-pack tool with the original full lowercase Git revision
+and pack digest from an independent build record. Keep the output private.
+
+```powershell
+& $tool inspect-frozen-windows-pack --pack-root $absoluteSignedPackRoot `
+    --worker-source-revision $originalRevision --expected-pack-digest $recordedDigest
+```
+
+The command opens the existing absolute directory without following links,
+checks the signature under the embedded Windows policy key and verifies the
+complete inventory. It requires an exact source match even for a previously
+approved worker. The signed backend, provider, worker path and epoch must match
+the Windows signing policy. Vulkan also requires the adjacent loader pinned
+by the current toolchain. A stale loader requires a matching signed rebuild.
+
+Success writes one JSON object with a single `proposed_entry` for comparison
+against the independent worker hash and build record. Errors return a nonzero
+exit code without a proposal. The command never launches a worker, edits the
+compatibility table, reads private keys or changes activation or security state.
+It cannot establish build provenance, runtime health, release eligibility or
+Auto qualification. Any table change still needs separate source review.
+
+### Worker launch and session constraints
+
 Windows workers use the canonical OS-reported system directory as their working
 directory. A pack's deeply nested directory can exceed Windows' current-directory
 launch limit even when its absolute executable path is supported. Resolution is

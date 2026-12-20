@@ -121,6 +121,8 @@ pub(crate) struct FrozenCpuWorkerCandidate<'a> {
     pub(crate) runtime_abi_version: u16,
 }
 
+#[derive(Serialize)]
+#[serde(tag = "kind", rename = "gpu")]
 pub(crate) struct FrozenGpuWorkerCandidate<'a> {
     pub(crate) origin_app_build: &'a str,
     pub(crate) worker_build: &'a str,
