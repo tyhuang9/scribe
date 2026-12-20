@@ -62,6 +62,8 @@ $expectedCaptureFilters = @(
     'onnx_worker::tests::auto_warm_mixed_pack_reconsiders_both_devices_when_power_changes',
     'onnx_worker::tests::gpu_pack_probe_projects_auto_power_prefilter_diagnostic',
     'gpu_worker_pack::tests::discovery_diagnostics_are_categorical_path_free_and_bounded',
+    'gpu_worker_pack::tests::windows_staging_matches_discovery_backends_and_preserves_cuda_descriptor',
+    'gpu_worker_pack::tests::windows_staging_rejects_signed_vulkan_pack_without_current_loader',
     'windows_gpu_capture::telemetry::tests',
     'windows_gpu_capture::campaign::tests',
     'windows_gpu_probe::tests',

@@ -532,6 +532,20 @@ packs are explicitly supplied. When a release includes packs, the same catalog i
 portable payload and the installer copies that exact tree; CI emits a separate
 per-pack installed and compressed size report from the verified catalog.
 
+On Windows, `--scribe-verify-worker-pack` takes an absolute local pack path.
+It pins the existing directory chain, verifies the signed inventory, and
+accepts only the CUDA and Vulkan backends supported by discovery. For Vulkan,
+it checks the exact worker-adjacent policy loader against the desktop's pin
+before emitting a descriptor. A signed pack with an older loader fails staging
+even when its frozen worker identity is approved. This read-only check does
+not load the DLL, start a worker, or advance security records. The launcher
+repeats the check on the actual installed files.
+
+To exercise a matching loader locally, set `SCRIBE_TEST_VULKAN_POLICY_LOADER`
+to the absolute path of the reviewed DLL and run
+`cargo test --locked --offline --bin local-transcriber --features ui-harness gpu_worker_pack::tests::windows_staging_accepts_exact_policy_loader_without_loading_it -- --ignored --exact`.
+The test uses a temporary fixture signed with the test key and requires no GPU.
+
 Repository tooling contains no production private key. The candidate-ref
 workflow contains no production-key secret reference and keeps candidate-ref
 builds CPU-only. A default-branch manual run can consume an exact completed
