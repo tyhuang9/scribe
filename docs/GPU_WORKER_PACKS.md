@@ -176,6 +176,11 @@ the device. Load, transcription and health checks stay bound to the admitted
 worker generation. A replacement must pass its own handshake. Diagnostics use
 the selected worker's device index and pre-load memory. The admission catalog
 may be reused only while the exact same live warm worker owns the route.
+Scribe retains the verified devices from discovery and reapplies qualification,
+power and health checks for each request. When one pack serves both integrated
+and discrete GPUs, plugging in can restore a discrete candidate on the next
+request without forcing a new provider probe. Any newly selected worker still
+has to pass its own Hello.
 Warm reuse deliberately does not compare post-load free memory,
 because the admitted model itself consumes it. Every cold, changed, or retired
 GPU route requires a fresh Hello before Auto can attempt it. Runtime OOM,

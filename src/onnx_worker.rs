@@ -9526,9 +9526,9 @@ struct InferenceWorkerRoutePlan {
     health: Option<GpuRouteHealth>,
     selection_power_source: Option<PowerSource>,
     skipped_targets: Vec<SkippedBackend>,
-    // This owns a fresh Hello result only for the lifetime of the current
-    // request. It may be retained after the matching route becomes the live
-    // warm owner, but never becomes a stable device or health identity.
+    // Keep the original verified discovery facts, never the routes or skips
+    // filtered by a previous request's power and health decisions. Reuse is
+    // limited to the exact live warm owner and always repeats qualification.
     auto_live_admission: Option<VerifiedGpuRouteCatalog>,
 }
 
@@ -11762,23 +11762,24 @@ impl InferenceWorkerRegistry {
         allow_unprobed_idle_health: bool,
         selection_power_source: PowerSource,
     ) -> (InferenceWorkerRoutePlan, Option<AutoAdmissionWitness>) {
+        // One pack can expose both integrated and discrete devices. The pack
+        // fingerprint can stay unchanged across a power transition, so a
+        // battery-filtered catalog would lose the discrete route on AC.
         let qualified = auto_qualified_gpu_route_catalog_with_admission(
-            catalog,
+            catalog.clone(),
             policy,
             model_digest,
             selection_power_source,
         );
-        let catalog = qualified.catalog;
-        let auto_live_admission = (!catalog.routes.is_empty()).then(|| catalog.clone());
         let mut plan = health_filtered_gpu_route_plan_with_pending(
-            catalog,
+            qualified.catalog,
             model_digest,
             self.gpu_health_path.as_ref(),
             Arc::clone(&self.pending_gpu_health),
             allow_unprobed_idle_health,
         );
         plan.selection_power_source = Some(selection_power_source);
-        plan.auto_live_admission = auto_live_admission;
+        plan.auto_live_admission = (!plan.routes.is_empty()).then_some(catalog);
         reserve_auto_cpu_fallback(&mut plan, &self.routes);
         (plan, qualified.volatile_admission_witness)
     }
@@ -24420,6 +24421,158 @@ mod tests {
             DeviceClass::IntegratedGpu
         );
         assert_eq!(plan.routes[1].provider, WorkerProvider::Cpu);
+    }
+
+    #[test]
+    fn auto_warm_mixed_pack_reconsiders_both_devices_when_power_changes() {
+        let model = gguf_artifact_fixture("auto-mixed-power");
+        let RuntimeArtifact::Gguf(gguf) = &model.artifact else {
+            unreachable!()
+        };
+        let digest = &gguf.expected_sha256;
+        let mut registry =
+            InferenceWorkerRegistry::with_cpu_supervisor(InferenceWorkerSupervisor::unstarted());
+        registry.gpu_health_path = Some(Arc::new(model.root.join("health.json")));
+
+        // These devices share one provider and pack, so changing power does
+        // not change the pack allowlist or the physical discovery fingerprint.
+        let mut discrete = verified_gpu_route(
+            BackendKind::Vulkan,
+            "native:pci:0000:01:00.0",
+            "fixture-driver",
+            'a',
+        );
+        let mut integrated = verified_gpu_route(
+            BackendKind::Vulkan,
+            "native:pci:0000:02:00.0",
+            "fixture-driver",
+            'a',
+        );
+        let mut unqualified = verified_gpu_route(
+            BackendKind::Vulkan,
+            "native:pci:0000:03:00.0",
+            "unmatched-driver",
+            'a',
+        );
+        unqualified.target.as_mut().unwrap().process_index = Some(2);
+        for route in [&mut discrete, &mut integrated, &mut unqualified] {
+            route.auto_admission = None;
+        }
+        let target = integrated.target.as_mut().unwrap();
+        target.device_class = DeviceClass::IntegratedGpu;
+        target.process_index = Some(1);
+        let policy = AutoQualificationPolicy::exact_pack_fixture_for_power_filter(
+            target.backend,
+            &target.provider_id,
+            target.pack.as_ref().unwrap(),
+            digest,
+            &[DeviceClass::DiscreteGpu, DeviceClass::IntegratedGpu],
+        );
+        let launcher = Arc::new(TestLauncher::new([TestMode::RuntimeDiagnostics(Box::new(
+            diagnostics_with_child_gpu_context(target.clone()),
+        ))]));
+        integrated.supervisor = inference_supervisor_with_launcher(launcher.clone());
+        let discovered = verified_gpu_catalog(vec![discrete, integrated, unqualified]);
+        let fingerprint = &discovered.discovery_fingerprint;
+        let plan_for = |catalog, power| {
+            registry
+                .auto_gpu_route_plan(catalog, &policy, digest, false, power)
+                .0
+        };
+        let battery = plan_for(discovered.clone(), PowerSource::Battery);
+        let skips = |plan: &InferenceWorkerRoutePlan| {
+            plan.skipped_targets
+                .iter()
+                .map(|skip| skip.reason)
+                .collect::<Vec<_>>()
+        };
+        use BackendSkipReason::{BatteryPolicy, NotAutoQualified, Quarantined, UnknownPowerSource};
+        assert_eq!(skips(&battery), [NotAutoQualified, BatteryPolicy]);
+        let winner = &battery.routes[0];
+        assert_eq!(
+            winner.target.as_ref().unwrap().device_class,
+            DeviceClass::IntegratedGpu
+        );
+        assert_eq!(battery.routes.len(), 2);
+        assert_eq!(battery.routes[1].provider, WorkerProvider::Cpu);
+        registry.prepare_route(winner).unwrap();
+        winner
+            .supervisor
+            .load(model.artifact.clone(), AccelerationPreference::Gpu)
+            .unwrap();
+
+        let replan = |plan: &InferenceWorkerRoutePlan, power| {
+            registry
+                .retain_auto_live_admission(
+                    plan.auto_live_admission.as_ref().unwrap(),
+                    winner,
+                    &model.artifact,
+                )
+                .unwrap();
+            let active = registry.active_warm_auto_route(&model.artifact).unwrap();
+            let lookup = registry
+                .auto_gpu_routes
+                .lock()
+                .unwrap()
+                .auto_live_admission_lookup(fingerprint, Some(&active), power, Instant::now());
+            let GpuRouteCatalogLookup::Successful(catalog) = lookup else {
+                panic!("the exact live owner should not require a new provider probe");
+            };
+            plan_for(catalog, power)
+        };
+        let same = replan(&battery, PowerSource::Battery);
+        assert_eq!(same.skipped_targets, battery.skipped_targets);
+        assert_eq!(same.diagnostic, battery.diagnostic);
+        let ac = replan(&same, PowerSource::Ac);
+        assert_eq!(
+            ac.routes.len(),
+            3,
+            "plugging in must restore the discrete candidate"
+        );
+        assert_eq!(
+            ac.routes[0].target.as_ref().unwrap().device_class,
+            DeviceClass::DiscreteGpu
+        );
+        assert_eq!(
+            ac.routes[1].target.as_ref().unwrap().device_class,
+            DeviceClass::IntegratedGpu
+        );
+        assert_eq!(ac.routes[2].provider, WorkerProvider::Cpu);
+        assert!(matches!(
+            ac.routes[0].auto_admission,
+            Some(AutoAdmission::Qualified { .. })
+        ));
+        assert_eq!(skips(&ac), [NotAutoQualified]);
+        assert!(!ac.diagnostic.as_deref().unwrap().contains("battery"));
+        let unknown = replan(&ac, PowerSource::Unknown);
+        assert_eq!(unknown.routes.len(), 2);
+        assert_eq!(skips(&unknown), [NotAutoQualified, UnknownPowerSource]);
+        assert!(!unknown.diagnostic.as_deref().unwrap().contains("battery"));
+        let back = replan(&unknown, PowerSource::Ac);
+        assert_eq!(back.routes.len(), 3);
+        assert_eq!(back.skipped_targets, ac.skipped_targets);
+        assert_eq!(back.diagnostic, ac.diagnostic);
+
+        // A device becoming power-eligible cannot bypass a fresh health denial.
+        back.health
+            .as_ref()
+            .unwrap()
+            .record_failure(&back.routes[0], FailureObservation::WorkerCrash);
+        let denied = replan(&battery, PowerSource::Ac);
+        assert_eq!(denied.routes.len(), 2);
+        assert!(InferenceWorkerRegistry::same_supervisor(
+            &denied.routes[0].supervisor,
+            &winner.supervisor,
+        ));
+        assert_eq!(skips(&denied), [NotAutoQualified, Quarantined]);
+        assert_eq!(denied.routes[1].provider, WorkerProvider::Cpu);
+        assert_eq!(
+            denied.health.unwrap().witnesses,
+            battery.health.as_ref().unwrap().witnesses
+        );
+        assert_eq!(launcher.launches.load(Ordering::Acquire), 1);
+        assert!(registry.active_warm_auto_route(&model.artifact).is_some());
+        registry.shutdown().unwrap();
     }
 
     #[test]
