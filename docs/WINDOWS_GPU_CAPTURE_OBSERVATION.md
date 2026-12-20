@@ -627,6 +627,56 @@ and
 APIs. Their endpoint results do not establish a resolved native inference-thread
 count, which remains unavailable.
 
+## Compare a completed campaign offline
+
+The collector can finish successfully even when every GPU transcript differs
+from its CPU pair. Run the comparison separately on a saved campaign before
+interpreting its timings. Supply the absolute path and the lowercase SHA-256
+recorded for that file. The command reads one bounded report, prints one JSON
+summary, and leaves the file untouched.
+
+```powershell
+pwsh -NoProfile -File .\scripts\compare-windows-gpu-campaign.ps1 `
+    -ReportPath $absoluteCampaignPath -ReportSha256 $recordedReportSha256
+$comparisonExit = $LASTEXITCODE
+```
+
+For an independently reviewed reference, also pass
+`-ExpectedTranscriptSha256 $expectedDigest`. Use the collector's UTF-8 digest
+after collapsing whitespace, trimming and lowercasing. Punctuation is retained.
+`expected_transcript_mismatches` counts individual measured requests against
+that digest, or stays null when no reference was supplied. Pair agreement
+alone cannot establish that either transcript was correct. A digest mismatch
+cannot identify which words or punctuation differed.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | All measured transcripts agree, any supplied reference matches, and both phase timings meet the comparison threshold. |
+| 1 | Input rejected. Check the path, file hash, schema, completion, cleanup and record sequence. No partial summary is emitted. |
+| 2 | The summary lists transcript variation, pair or reference differences, or a GPU end-to-end p95 over 110% of CPU in either phase. |
+
+The comparison accepts complete unsigned schema-3 and guarded schema-4
+campaigns from the current Windows CUDA and Vulkan providers. It checks the
+guard's 108 observations when present. It verifies the fixed alternating
+schedule and generation references, then excludes both priming records.
+It compares each of five cold and twenty warm CPU/GPU pairs and counts
+distinct digests across all 25 measurements per target. This catches shared
+drift even when the two targets agree in every pair.
+
+Cold and warm results separately report nearest-rank p50 and p95 for
+instrumented end-to-end time, backend time, sampled private commit and GPU
+local/non-local segment usage. Segment usage is not physical VRAM occupancy.
+These diagnostics omit paths, device identities, handshake frames and hashes.
+The report hash checks the chosen bytes only. This tool cannot authenticate
+their origin, verify the installed payload, establish ordinary application
+latency, issue qualification evidence or enable Auto. The installed verifier
+still requires its own schema-3 report and independently pinned identities.
+
+Run the focused offline fixtures with
+`pwsh -NoProfile -File .\scripts\test-windows-local-frozen-test-installer.ps1 -CampaignComparisonOnly`.
+The Windows packaging suite runs them as part of
+`pwsh -NoProfile -File .\scripts\test-windows-release-packaging.ps1`.
+
 ## Optional sampled base power-scheme guard
 
 Frozen campaigns may add `--guard-power-plan` (PowerShell `-GuardPowerPlan`).
