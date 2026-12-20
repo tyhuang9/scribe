@@ -69,6 +69,13 @@ stages and authenticated, schema-approved device facts. Device display names,
 volatile process indexes, raw Hello frames, native errors and worker stderr are
 excluded; driver identity is represented by a SHA-256 rather than raw text.
 
+At the launch stage, `vulkan_loader_identity_mismatch` means the signed
+inventory's adjacent Vulkan loader has a different size or SHA-256 from the
+desktop's reviewed loader. This check happens before the child starts. Use
+a matching verified worker pack and desktop build. Replacing the DLL would
+invalidate the signed inventory. Other launch failures keep their existing
+categories, and an expired discovery deadline takes precedence.
+
 The existing ten-second provider-discovery budget is shared by all accepted
 pack launches and Hello exchanges. Catalog hashing, signature verification and
 OS security-record locking happen before that provider budget and are not

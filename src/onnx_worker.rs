@@ -10092,6 +10092,7 @@ pub(crate) enum GpuPackProbeIssue {
     ReleaseAuthorityRejected,
     NotAutoQualified,
     AutoPowerPolicyExcluded,
+    VulkanLoaderIdentityMismatch,
     ProviderProbeRejected,
     DriverVersionUnavailable,
     PackLimitExceeded,
@@ -10182,6 +10183,22 @@ fn probe_issue(issue: crate::gpu_worker_pack::PackDiscoveryIssue) -> GpuPackProb
         PackDiscoveryIssue::AutoPowerPolicyExcluded => GpuPackProbeIssue::AutoPowerPolicyExcluded,
         PackDiscoveryIssue::ProviderProbeRejected => GpuPackProbeIssue::ProviderProbeRejected,
         PackDiscoveryIssue::DriverVersionUnavailable => GpuPackProbeIssue::DriverVersionUnavailable,
+    }
+}
+
+#[cfg(all(windows, feature = "windows-gpu-capture-observation"))]
+fn probe_failure_issue(
+    backend: PackBackend,
+    stage: GpuPackProbeStage,
+    error: &anyhow::Error,
+) -> GpuPackProbeIssue {
+    if backend == PackBackend::Vulkan
+        && stage == GpuPackProbeStage::Launch
+        && error.is::<crate::windows_vulkan_loader::SignedLoaderIdentityMismatch>()
+    {
+        GpuPackProbeIssue::VulkanLoaderIdentityMismatch
+    } else {
+        GpuPackProbeIssue::ProviderProbeRejected
     }
 }
 
@@ -10381,7 +10398,7 @@ pub(crate) fn run_production_gpu_pack_probe() -> ProductionGpuPackProbeReport {
                 }
                 None
             }
-            Err(_) => {
+            Err(error) => {
                 let (stage, issue) = if provider_deadline.remaining().is_err() {
                     probe_completed = false;
                     (
@@ -10389,7 +10406,8 @@ pub(crate) fn run_production_gpu_pack_probe() -> ProductionGpuPackProbeReport {
                         GpuPackProbeIssue::SharedBudgetExhausted,
                     )
                 } else {
-                    (state.stage(), GpuPackProbeIssue::ProviderProbeRejected)
+                    let stage = state.stage();
+                    (stage, probe_failure_issue(backend, stage, &error))
                 };
                 diagnostics.push(GpuPackProbeDiagnostic {
                     stage,
@@ -18149,6 +18167,38 @@ mod tests {
         drop(context);
         drop(lease);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(all(windows, feature = "windows-gpu-capture-observation"))]
+    #[test]
+    fn gpu_pack_probe_distinguishes_only_typed_vulkan_loader_pin_failures() {
+        use crate::windows_vulkan_loader::SignedLoaderIdentityMismatch;
+
+        let mismatch = anyhow::Error::new(SignedLoaderIdentityMismatch).context("private detail");
+        let issue = probe_failure_issue(PackBackend::Vulkan, GpuPackProbeStage::Launch, &mismatch);
+        assert_eq!(
+            serde_json::to_value(issue).unwrap(),
+            "vulkan_loader_identity_mismatch"
+        );
+        let same_message = anyhow!(SignedLoaderIdentityMismatch.to_string());
+        for (backend, stage, error) in [
+            (
+                PackBackend::Vulkan,
+                GpuPackProbeStage::Launch,
+                &same_message,
+            ),
+            (PackBackend::Cuda, GpuPackProbeStage::Launch, &mismatch),
+            (
+                PackBackend::Vulkan,
+                GpuPackProbeStage::HelloAuthentication,
+                &mismatch,
+            ),
+        ] {
+            assert_eq!(
+                probe_failure_issue(backend, stage, error),
+                GpuPackProbeIssue::ProviderProbeRejected
+            );
+        }
     }
 
     #[cfg(all(windows, feature = "windows-gpu-capture-observation"))]
