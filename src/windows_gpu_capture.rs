@@ -11,7 +11,7 @@ mod telemetry;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -26,6 +26,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::backend_policy::PowerSource;
+use crate::benchmark::inputs::{MAX_WAV_BYTES, hash_file, validate_campaign_wav};
 use crate::model_catalog::ArtifactFormat;
 use crate::onnx_worker::{
     CaptureFrozenInputs, CaptureObservationWorker, CapturePackPin, CaptureWorkerPin,
@@ -41,7 +42,6 @@ use telemetry::{SamplingSession, TelemetrySummary, VideoMemorySummary};
 
 const COMMAND_FLAG: &str = "--scribe-windows-gpu-capture-observation";
 const MAX_MODEL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-const MAX_WAV_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_REPORT_BYTES: usize = 1024 * 1024;
 const MAX_SELECTOR_BYTES: usize = 256;
 
@@ -211,12 +211,7 @@ fn run_local_command(args: &[OsString]) -> Result<()> {
     run_single_capture(options, affinity, collector_affinity)
 }
 
-fn run_single_capture(
-    options: CommandOptions,
-    affinity: Option<Arc<CaptureWorkerAffinity>>,
-    collector_affinity: Option<CollectorAffinityGuard>,
-) -> Result<()> {
-    require_collector_affinity(collector_affinity.as_ref())?;
+fn verify_capture_inputs(options: &CommandOptions) -> Result<(VerifiedInput, VerifiedInput)> {
     let mut model = verify_input(
         &options.model,
         &options.model_sha256,
@@ -228,6 +223,19 @@ fn run_single_capture(
     // read-only, non-delete-sharing handles then remain live through cleanup.
     require_retained_digest(&mut model)?;
     require_retained_digest(&mut wav)?;
+    // Check only the header here. The same retained handle is rewound for
+    // decoding after both workers negotiate observation support.
+    validate_campaign_wav(&mut wav.file, wav.size)?;
+    Ok((model, wav))
+}
+
+fn run_single_capture(
+    options: CommandOptions,
+    affinity: Option<Arc<CaptureWorkerAffinity>>,
+    collector_affinity: Option<CollectorAffinityGuard>,
+) -> Result<()> {
+    require_collector_affinity(collector_affinity.as_ref())?;
+    let (model, mut wav) = verify_capture_inputs(&options)?;
     let artifact = RuntimeArtifact::Gguf(RuntimeModel {
         id: ModelId::new("windows-gpu-capture-observation"),
         path: model.path.clone(),
@@ -311,7 +319,6 @@ fn run_single_capture(
         let cleanup = gpu_worker.shutdown().and(cpu_worker.shutdown());
         return combine_operation_cleanup(Err(error), cleanup);
     }
-    wav.file.seek(SeekFrom::Start(0))?;
     let audio = match PreparedAudio::from_wav_reader(&mut wav.file)
         .context("hash-pinned WAV input could not be prepared")
     {
@@ -869,7 +876,7 @@ fn verify_input(path: &Path, expected: &str, max_bytes: u64, label: &str) -> Res
     let mut file = options
         .open(path)
         .with_context(|| format!("could not retain the {label} input"))?;
-    let sha256 = hash_file(&mut file)?;
+    let sha256 = hash_file(&mut file, metadata.len())?;
     if sha256 != expected {
         bail!("{label} input does not match its pinned SHA-256")
     }
@@ -882,25 +889,10 @@ fn verify_input(path: &Path, expected: &str, max_bytes: u64, label: &str) -> Res
 }
 
 fn require_retained_digest(input: &mut VerifiedInput) -> Result<()> {
-    if hash_file(&mut input.file)? != input.sha256 {
+    if hash_file(&mut input.file, input.size)? != input.sha256 {
         bail!("retained capture input changed before worker launch")
     }
     Ok(())
-}
-
-fn hash_file(file: &mut File) -> Result<String> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    file.seek(SeekFrom::Start(0))?;
-    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn reject_reparse_components(path: &Path) -> Result<()> {
@@ -1012,6 +1004,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Cursor, Seek};
+
     use super::*;
 
     fn command_args() -> Vec<OsString> {
@@ -1034,6 +1028,99 @@ mod tests {
             "--output".into(),
             r"C:\capture\observation.json".into(),
         ]
+    }
+
+    fn with_capture_inputs(wav: &[u8], check: impl FnOnce(Vec<OsString>)) {
+        let mut nonce = [0_u8; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!("scribe-capture-inputs-{}", hex(&nonce)));
+        std::fs::create_dir(&root).unwrap();
+        let model = root.join("fixture.gguf");
+        let fixture = root.join("fixture.wav");
+        let output = root.join("report.json");
+        std::fs::write(&model, b"GGUF").unwrap();
+        std::fs::write(&fixture, wav).unwrap();
+        let mut args = command_args();
+        for (flag, value) in [
+            ("--model", model.clone().into_os_string()),
+            ("--model-sha256", hex(&Sha256::digest(b"GGUF")).into()),
+            ("--wav", fixture.clone().into_os_string()),
+            ("--wav-sha256", hex(&Sha256::digest(wav)).into()),
+            ("--output", output.clone().into_os_string()),
+        ] {
+            let index = args.iter().position(|arg| arg == flag).unwrap();
+            args[index + 1] = value;
+        }
+        check(args);
+        assert!(!output.exists());
+        std::fs::remove_file(fixture).unwrap();
+        std::fs::remove_file(model).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    fn fixture_wav(sample_rate: u32) -> Vec<u8> {
+        let mut bytes = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(
+            &mut bytes,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        writer.write_sample(123_i16).unwrap();
+        writer.finalize().unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn capture_inputs_reject_invalid_wav_before_worker_preflight() {
+        let mut truncated = fixture_wav(16_000);
+        truncated.pop();
+        for (bytes, reason) in [
+            (b"invalid WAV".to_vec(), "invalid WAV header"),
+            (fixture_wav(7_999), "sample rate"),
+            (truncated, "retained file contains"),
+        ] {
+            with_capture_inputs(&bytes, |mut args| {
+                for campaign in [false, true] {
+                    if campaign {
+                        args.extend(["--campaign-power".into(), "ac".into()]);
+                    }
+                    let error = run_local_command(&args).unwrap_err();
+                    assert!(error.to_string().contains(reason), "{error:#}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn capture_inputs_check_digest_before_parsing_the_header() {
+        with_capture_inputs(b"invalid WAV", |mut args| {
+            let index = args.iter().position(|arg| arg == "--wav-sha256").unwrap();
+            args[index + 1] = "b".repeat(64).into();
+            let error = run_local_command(&args).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("WAV input does not match its pinned SHA-256")
+            );
+        });
+    }
+
+    #[test]
+    fn capture_inputs_leave_the_verified_wav_ready_to_decode() {
+        with_capture_inputs(&fixture_wav(16_000), |args| {
+            let options = parse_command(&args).unwrap();
+            let (_model, mut wav) = verify_capture_inputs(&options).unwrap();
+            assert_eq!(wav.file.stream_position().unwrap(), 0);
+            assert!(OpenOptions::new().write(true).open(&options.wav).is_err());
+            let audio = PreparedAudio::from_wav_reader(&mut wav.file).unwrap();
+            assert_eq!(audio.source_frames, 1);
+            assert_eq!(audio.source_sample_rate, 16_000);
+        });
     }
 
     #[test]

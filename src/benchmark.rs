@@ -16,6 +16,7 @@ use crate::transcription::{
 };
 
 mod app_path_campaign;
+pub(crate) mod inputs;
 
 #[derive(Serialize)]
 struct LocalBenchmarkReport {
