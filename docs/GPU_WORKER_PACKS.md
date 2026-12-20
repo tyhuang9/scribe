@@ -190,9 +190,13 @@ or power-policy denials, and a changed power fact bypasses it. It is deliberatel
 excluded from stable device identity and warm-state fingerprints. The worker
 applies the AC/battery policy to the actual devices after qualification; unknown
 power is conservative and admits only integrated or unified GPUs. The next
-request reads power again before pack filtering, and execution rechecks power
-before starting GPU work. Active transcription is not migrated. CPU is appended
-as Auto's final fallback.
+request reads power again before pack filtering. Auto rechecks power before
+preparing a GPU route and again after authenticating the selected worker's
+Hello, before sending a model, audio, or health request. If AC was lost during
+startup, Scribe retires an ineligible worker and tries the remaining candidates
+without recording a GPU failure or a low-memory delay. Power changes after
+dispatch apply to the next request. Active transcription is not migrated.
+CPU is appended as Auto's final fallback.
 Explicit `GPU` deliberately bypasses the Auto evidence and available-memory
 thresholds: it may attempt a verified GPU with low or unknown available memory,
 but it never falls back to CPU and returns a GPU-only error if no GPU route can
