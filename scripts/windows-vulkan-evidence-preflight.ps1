@@ -1112,7 +1112,8 @@ function Assert-ScribeEvidenceReportJson([string]$Utf8Json) {
         'cpu', 'vulkan', 'expected_phrase_present_every_run',
         'normalized_transcript_parity', 'same_device_internally_verified'
     ) 'Pending evidence report'
-    if ($report.schema_version -ne 1 -or
+    # Legacy fixtures dropped punctuation before comparing CPU and Vulkan.
+    if ($report.schema_version -ne 2 -or
         $report.fixture_only -ne $true -or
         $report.untrusted -ne $true -or
         $report.auto_eligible -ne $false -or

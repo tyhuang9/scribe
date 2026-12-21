@@ -811,10 +811,28 @@ cargo test --locked --offline --bin local-transcriber --features inference-worke
 
 For Vulkan, substitute `verified_vulkan_fixture_pack_scif_model_hardware_smoke`.
 Do not add CUDA or Vulkan compile-time features to this parent harness: GPU
-libraries belong only in the selected external worker. The tests remove their
-temporary retained pack copy after worker shutdown; keep the source pack and
-pinned inputs until all planned checks finish. Failed runs may need separately
-verified cleanup after every worker has been reaped.
+libraries belong only in the selected external worker. The temporary store
+uses a short, exclusively created root under the test process's temp directory
+and preserves the signed pack ID, version and digest. Cleanup follows worker
+shutdown and is also attempted on test failure. Keep source packs and pinned
+inputs until all checks finish. If a process is killed, verify the exact
+scratch directory and worker exit before removing any leftover copy.
+
+### Windows CPU and Vulkan fixture comparison
+
+The smoke tests above check a phrase and warm reuse. A matching phrase or byte
+count alone cannot establish transcript parity. For a full local comparison,
+`scripts/run-windows-vulkan-evidence.ps1` uses five cold and twenty warm runs
+per backend. Its version 2 fixture report requires the same transcript across
+all measured CPU and Vulkan runs, including across cold and warm runs. It uses
+the campaign's Unicode lowercase and whitespace normalization and preserves
+punctuation. A missing comma fails the check. Mismatch errors omit the text.
+
+`Read-ScribeVerifiedEvidenceReport` rejects version 1 reports, which discarded
+punctuation. Regenerate those reports from the original inputs. The report
+remains untrusted, metadata-only and ineligible for Auto. Run
+`scripts/test-windows-vulkan-evidence.ps1` to exercise the consumer and
+publication checks without a GPU.
 
 ## Stage 4 launch binding
 

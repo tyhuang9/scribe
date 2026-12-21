@@ -37,12 +37,16 @@ pub(crate) fn hash_file(file: &mut File, expected_size: u64) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-pub(crate) fn normalized_transcript_sha256(value: &str) -> String {
-    let normalized = value
+pub(crate) fn normalize_campaign_transcript(value: &str) -> String {
+    value
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_lowercase();
+        .to_lowercase()
+}
+
+pub(crate) fn normalized_transcript_sha256(value: &str) -> String {
+    let normalized = normalize_campaign_transcript(value);
     format!("{:x}", Sha256::digest(normalized.as_bytes()))
 }
 

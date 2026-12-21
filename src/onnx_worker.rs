@@ -22329,6 +22329,10 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    use crate::benchmark::inputs::normalize_campaign_transcript;
+
+    // Version 1 discarded punctuation and allowed pairwise transcript drift.
+    const VULKAN_EVIDENCE_SCHEMA: u16 = 2;
     const VULKAN_EVIDENCE_COLD_RUNS: usize = 5;
     const VULKAN_EVIDENCE_WARM_RUNS: usize = 20;
     const VULKAN_EVIDENCE_MAX_MODEL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -22448,22 +22452,6 @@ mod tests {
             bail!("evidence SHA-256 must be lowercase canonical hexadecimal")
         }
         Ok(value.to_owned())
-    }
-
-    fn normalize_vulkan_evidence_transcript(value: &str) -> String {
-        value
-            .chars()
-            .map(|character| {
-                if character.is_alphanumeric() {
-                    character.to_ascii_lowercase()
-                } else {
-                    ' '
-                }
-            })
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
     }
 
     fn is_bounded_evidence_metadata(value: &str, max_bytes: usize) -> bool {
@@ -22697,7 +22685,7 @@ mod tests {
             wav_sha256: canonical_vulkan_evidence_sha256(&required_value(
                 "SCRIBE_VULKAN_EVIDENCE_WAV_SHA256",
             )?)?,
-            expected_phrase: normalize_vulkan_evidence_transcript(&required_value(
+            expected_phrase: normalize_campaign_transcript(&required_value(
                 "SCRIBE_VULKAN_EVIDENCE_EXPECTED_PHRASE",
             )?),
             expected_stable_device: std::env::var("SCRIBE_VULKAN_EVIDENCE_EXPECTED_STABLE_DEVICE")
@@ -22813,6 +22801,30 @@ mod tests {
     }
 
     #[test]
+    fn vulkan_evidence_requires_campaign_punctuation_and_stable_output() {
+        let observation = |text: &str| VulkanEvidenceObservation {
+            normalized_transcript: normalize_campaign_transcript(text),
+            end_to_end_ms: 10,
+            backend_processing_ms: 9,
+            model_load_ms: 1,
+            warm_reused: false,
+        };
+        let cpu = [observation(" Ask\nnot, WHY? ")];
+        let gpu = [observation("ask not, why?")];
+        assert_vulkan_evidence_transcripts(&cpu, &gpu, "ask not").unwrap();
+        for different in ["ask not why?", "ask not, why!", "ask not, when?"] {
+            let changed = [observation(different)];
+            assert!(assert_vulkan_evidence_transcripts(&cpu, &changed, "ask not").is_err());
+            let drift = [cpu[0].clone(), changed[0].clone()];
+            assert!(assert_vulkan_evidence_transcripts(&drift, &drift, "ask not").is_err());
+        }
+        assert!(assert_vulkan_evidence_transcripts(&cpu, &gpu, "other").is_err());
+        assert!(assert_vulkan_evidence_transcripts(&cpu, &gpu, "").is_err());
+        assert!(assert_vulkan_evidence_transcripts(&cpu, &[], "ask not").is_err());
+        assert!(assert_vulkan_evidence_transcripts(&[], &[], "ask not").is_err());
+    }
+
+    #[test]
     fn vulkan_evidence_report_is_metadata_only_and_create_new() {
         let cold = vec![
             VulkanEvidenceObservation {
@@ -22835,7 +22847,7 @@ mod tests {
             VULKAN_EVIDENCE_WARM_RUNS
         ];
         let report = VulkanEvidenceReport {
-            schema_version: 1,
+            schema_version: VULKAN_EVIDENCE_SCHEMA,
             fixture_only: true,
             untrusted: true,
             auto_eligible: false,
@@ -22883,6 +22895,7 @@ mod tests {
         write_vulkan_evidence_create_new(&output, &report).unwrap();
         let bytes = std::fs::read(&output).unwrap();
         let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("\"schema_version\":2"));
         assert!(text.contains("\"fixture_only\":true"));
         assert!(text.contains("\"untrusted\":true"));
         assert!(text.contains("\"auto_eligible\":false"));
@@ -23116,38 +23129,22 @@ mod tests {
                     .text
                     .to_ascii_lowercase()
                     .contains(&expected_text),
-                "{} transcript did not contain the known fixture phrase: {:?}",
-                spec.label,
-                execution.transcript.text
+                "{} transcript did not contain the known fixture phrase",
+                spec.label
             );
             assert_eq!(cpu_launcher.launches.load(Ordering::Acquire), 0);
             println!(
-                "verified {} SCIF smoke: device={} driver={} memory={} transcript_bytes={} warm_reused={}",
+                "verified {} SCIF smoke: transcript_bytes={} warm_reused={}",
                 spec.label,
-                target.device_id.as_str(),
-                target.driver_version.as_deref().unwrap(),
-                target.memory_total_bytes,
                 execution.transcript.text.len(),
                 execution.diagnostics.warm_reused
             );
             registry.shutdown().unwrap();
             lease_owner
         };
-        let cleanup_deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match std::fs::remove_dir_all(&lease_owner) {
-                Ok(()) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(error)
-                    if (error.kind() == std::io::ErrorKind::PermissionDenied
-                        || error.raw_os_error() == Some(32))
-                        && Instant::now() < cleanup_deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(error) => panic!("could not remove reaped fixture-pack lease: {error}"),
-            }
-        }
+        lease_owner
+            .cleanup()
+            .expect("remove reaped fixture-pack lease");
     }
 
     #[cfg(windows)]
@@ -23273,7 +23270,7 @@ mod tests {
             }
         }
         Ok(VulkanEvidenceObservation {
-            normalized_transcript: normalize_vulkan_evidence_transcript(&execution.transcript.text),
+            normalized_transcript: normalize_campaign_transcript(&execution.transcript.text),
             end_to_end_ms: vulkan_evidence_millis(started.elapsed().as_millis(), "end-to-end")?,
             backend_processing_ms: vulkan_evidence_millis(
                 execution.processing_duration_ms,
@@ -23349,26 +23346,26 @@ mod tests {
         Ok(runs)
     }
 
-    #[cfg(windows)]
-    fn assert_vulkan_evidence_transcripts(
-        cpu: &[VulkanEvidenceObservation],
+    fn assert_vulkan_evidence_transcripts<'a>(
+        cpu: &'a [VulkanEvidenceObservation],
         gpu: &[VulkanEvidenceObservation],
         expected_phrase: &str,
-    ) -> Result<()> {
+    ) -> Result<&'a str> {
         if cpu.len() != gpu.len() || cpu.is_empty() {
             bail!("CPU and Vulkan evidence runs are not comparable")
         }
-        for (cpu_run, gpu_run) in cpu.iter().zip(gpu) {
-            if !cpu_run.normalized_transcript.contains(expected_phrase)
-                || !gpu_run.normalized_transcript.contains(expected_phrase)
-            {
-                bail!("fixture phrase was absent from a measured transcript")
-            }
-            if cpu_run.normalized_transcript != gpu_run.normalized_transcript {
-                bail!("CPU and Vulkan normalized transcripts diverged")
-            }
+        let reference = &cpu[0].normalized_transcript;
+        if expected_phrase.is_empty() || !reference.contains(expected_phrase) {
+            bail!("fixture phrase was absent from the CPU reference")
         }
-        Ok(())
+        if cpu
+            .iter()
+            .chain(gpu)
+            .any(|run| &run.normalized_transcript != reference)
+        {
+            bail!("a measured transcript diverged from the CPU reference")
+        }
+        Ok(reference)
     }
 
     #[cfg(windows)]
@@ -23466,10 +23463,16 @@ mod tests {
         )
         .expect("Vulkan warm evidence");
 
-        assert_vulkan_evidence_transcripts(&cpu_cold, &gpu_cold, &inputs.expected_phrase)
-            .expect("cold transcript parity");
-        assert_vulkan_evidence_transcripts(&cpu_warm, &gpu_warm, &inputs.expected_phrase)
-            .expect("warm transcript parity");
+        let cold_reference =
+            assert_vulkan_evidence_transcripts(&cpu_cold, &gpu_cold, &inputs.expected_phrase)
+                .expect("cold transcript parity");
+        let warm_reference =
+            assert_vulkan_evidence_transcripts(&cpu_warm, &gpu_warm, &inputs.expected_phrase)
+                .expect("warm transcript parity");
+        assert!(
+            cold_reference == warm_reference,
+            "cold and warm transcripts diverged"
+        );
         let pack = target.pack.as_ref().expect("Vulkan target pack identity");
         let source_revision = env!("SCRIBE_BUILD_REVISION");
         assert!(
@@ -23477,7 +23480,7 @@ mod tests {
                 && source_revision.bytes().all(|byte| byte.is_ascii_hexdigit())
         );
         let report = VulkanEvidenceReport {
-            schema_version: 1,
+            schema_version: VULKAN_EVIDENCE_SCHEMA,
             fixture_only: true,
             untrusted: true,
             auto_eligible: false,
@@ -23524,21 +23527,9 @@ mod tests {
         };
         drop(binding);
         write_vulkan_evidence_after_cleanup(&inputs.output, &report, || {
-            let cleanup_deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match std::fs::remove_dir_all(&lease_owner) {
-                    Ok(()) => return Ok(()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                    Err(error)
-                        if (error.kind() == std::io::ErrorKind::PermissionDenied
-                            || error.raw_os_error() == Some(32))
-                            && Instant::now() < cleanup_deadline =>
-                    {
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(error) => return Err(error).context("remove reaped fixture-pack lease"),
-                }
-            }
+            lease_owner
+                .cleanup()
+                .context("remove reaped fixture-pack lease")
         })
         .expect("clean up the fixture lease and stage a bounded metadata-only evidence artifact");
     }
