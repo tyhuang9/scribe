@@ -1,4 +1,4 @@
-//! Bounded Windows Vulkan execution projection, never a discovery source.
+//! Bounded Windows GPU execution paths, never a discovery source.
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -27,7 +27,7 @@ fn inventory_fits(root: &Path, lease: &VerifiedPackLease) -> bool {
 }
 
 fn needs_copy(lease: &VerifiedPackLease) -> bool {
-    lease.verified_pack().backend == PackBackend::Vulkan
+    super::WINDOWS_PACK_BACKENDS.contains(&lease.verified_pack().backend)
         && std::fs::canonicalize(&lease.verified_pack().root)
             .map_or(true, |root| !inventory_fits(&root, lease))
 }
@@ -37,15 +37,37 @@ pub(super) fn needs_preparation(discovery: &PackLeaseDiscovery) -> bool {
 }
 
 pub(super) fn prepare_with_permission(
-    discovery: PackLeaseDiscovery,
+    mut discovery: PackLeaseDiscovery,
     allow_execution_copy: bool,
     prepare: impl FnOnce(PackLeaseDiscovery) -> PackLeaseDiscovery,
 ) -> PackLeaseDiscovery {
-    if allow_execution_copy {
-        prepare(discovery)
-    } else {
-        reject_unacknowledged(discovery)
+    if !allow_execution_copy {
+        return reject_unacknowledged(discovery);
     }
+    // Do not materialize a known-incompatible Vulkan pack or turn its fixed
+    // rejection into a transient store failure that evicts a warm CUDA route.
+    // The resolver still checks the complete loader immediately before launch.
+    discovery.leases.retain(|lease| {
+        let pack = lease.verified_pack();
+        if pack.backend != PackBackend::Vulkan || !needs_copy(lease) {
+            return true;
+        }
+        let Err(error) = crate::windows_vulkan_loader::validate_verified_pack_loader(lease) else {
+            return true;
+        };
+        let issue = if error.is::<crate::windows_vulkan_loader::SignedLoaderIdentityMismatch>() {
+            PackDiscoveryIssue::VulkanLoaderIdentityMismatch
+        } else {
+            PackDiscoveryIssue::ProviderProbeRejected
+        };
+        discovery.diagnostics.push(PackDiscoveryDiagnostic::pack(
+            issue,
+            &pack.pack_id,
+            pack.backend,
+        ));
+        false
+    });
+    prepare(discovery)
 }
 
 fn reject_unacknowledged(mut discovery: PackLeaseDiscovery) -> PackLeaseDiscovery {
@@ -71,7 +93,7 @@ pub(super) fn prepare(discovery: PackLeaseDiscovery) -> PackLeaseDiscovery {
     prepare_with_root(discovery, private_root.as_deref())
 }
 
-fn prepare_with_root(
+pub(super) fn prepare_with_root(
     mut discovery: PackLeaseDiscovery,
     private_root: Option<&Path>,
 ) -> PackLeaseDiscovery {
@@ -88,16 +110,8 @@ fn prepare_with_root(
                 .unwrap_or(&ProductionTrustRoot);
             #[cfg(not(test))]
             let trust = &ProductionTrustRoot;
-            let verifier = PackVerifier::new(
-                trust,
-                Compatibility {
-                    app_build: crate::onnx_worker::DESKTOP_BUILD_ID,
-                    worker_build: crate::onnx_worker::INFERENCE_WORKER_BUILD_ID,
-                    target_os: std::env::consts::OS,
-                    target_arch: std::env::consts::ARCH,
-                    allowed_backends: &[PackBackend::Vulkan],
-                },
-            );
+            let verifier =
+                PackVerifier::new(trust, Compatibility::current(super::WINDOWS_PACK_BACKENDS));
             let prepared = private_root
                 .ok_or(PackDiscoveryIssue::ExecutionPathRejected)
                 .and_then(|root| prepare_at(&lease, root, &verifier));
@@ -179,7 +193,61 @@ fn prepare_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu_worker_pack::manifest::test_support::{leased_fixture, temp_root};
+    use crate::gpu_worker_pack::manifest::test_support::{
+        leased_fixture, leased_gpu_fixture, temp_root,
+    };
+
+    #[test]
+    fn long_cuda_copy_preserves_dependencies_and_rejects_a_stale_vulkan_sibling() {
+        let root = temp_root("lc");
+        let long = root.join("x".repeat(120));
+        let (verifier, cuda) = leased_gpu_fixture(&long.join("c"), PackBackend::Cuda);
+        let (_, vulkan) = leased_gpu_fixture(&long.join("v"), PackBackend::Vulkan);
+        let (_, short) = leased_gpu_fixture(&root.join("s"), PackBackend::Cuda);
+        let short = Arc::new(short);
+        let cuda = Arc::new(cuda);
+        let discovery = PackLeaseDiscovery {
+            leases: vec![Arc::clone(&cuda), Arc::new(vulkan), Arc::clone(&short)],
+            diagnostics: Vec::new(),
+            catalog_generation: Some("bundled".into()),
+        };
+        let cache = root.join("e");
+        let denied = prepare_with_permission(discovery.clone(), false, |_| panic!("copy denied"));
+        assert_eq!(denied.leases.len(), 1);
+        assert!(Arc::ptr_eq(&denied.leases[0], &short));
+        assert_eq!(denied.diagnostics.len(), 2);
+        assert!(
+            denied
+                .diagnostics
+                .iter()
+                .all(|d| d.issue == PackDiscoveryIssue::ExecutionCopyNotAcknowledged)
+        );
+        assert!(!cache.exists());
+        drop(denied);
+        let prepared =
+            prepare_with_permission(discovery, true, |d| prepare_with_root(d, Some(&cache)));
+        assert_eq!(prepared.leases.len(), 2);
+        let projected = &prepared.leases[0];
+        assert!(projected.has_execution_source());
+        assert!(Arc::ptr_eq(&prepared.leases[1], &short));
+        assert!(!cache.join("workers/packs/scribe-vulkan").exists());
+        assert_eq!(prepared.diagnostics.len(), 1);
+        assert_eq!(
+            prepared.diagnostics[0].issue,
+            PackDiscoveryIssue::VulkanLoaderIdentityMismatch
+        );
+        assert_eq!(prepared.catalog_generation.as_deref(), Some("bundled"));
+        assert_eq!(projected.copy_entries(), cuda.copy_entries());
+        assert_eq!(
+            std::fs::read(projected.verified_pack().root.join("bin/cublas64_12.dll")).unwrap(),
+            b"test dependency"
+        );
+        verifier.launchable_worker(projected).unwrap();
+        drop(prepared);
+        drop(cuda);
+        drop(short);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn path_budget_counts_utf16_prefix_and_nul_exactly() {

@@ -10366,7 +10366,8 @@ fn probe_pack_diagnostic(
 
     let stage = match diagnostic.issue {
         PackDiscoveryIssue::DriverVersionUnavailable => GpuPackProbeStage::DriverIdentity,
-        PackDiscoveryIssue::VulkanLoaderIdentityMismatch => GpuPackProbeStage::Launch,
+        PackDiscoveryIssue::VulkanLoaderIdentityMismatch
+        | PackDiscoveryIssue::ProviderProbeRejected => GpuPackProbeStage::Launch,
         _ => GpuPackProbeStage::PackCatalog,
     };
     GpuPackProbeDiagnostic {
@@ -29949,6 +29950,68 @@ mod tests {
         );
         assert!(first.is_finite() && second.is_finite());
         assert_eq!(after_reset, first);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "requires a production-trusted long-path CUDA bundle, GPU, catalog model and local epoch records"]
+    fn long_path_cuda_manual_worker_keeps_verified_model_warm() {
+        use crate::gpu_worker_pack::{
+            manifest::test_support::FixtureStore, prepare_long_cuda_test_bundle,
+        };
+        let bundle = required_fixture_path("SCRIBE_LONG_CUDA_BUNDLE");
+        let path = required_fixture_path("SCRIBE_TRANSCRIBE_CPP_GGUF");
+        assert!(bundle.is_absolute() && path.is_absolute());
+        let id = ModelId::new(crate::model_catalog::BUNDLED_BASE_MODEL_ID);
+        let manifest =
+            crate::model_catalog::runtime_artifact_manifest_for_path(&id, &path).unwrap();
+        let artifact = RuntimeArtifact::Gguf(RuntimeModel {
+            id,
+            path,
+            format: manifest.format,
+            expected_size_bytes: manifest.size_bytes,
+            expected_sha256: manifest.sha256.to_owned(),
+        });
+        let scratch = FixtureStore::create().unwrap();
+        {
+            let prepared = prepare_long_cuda_test_bundle(&bundle, &scratch);
+            let lease = Arc::clone(&prepared.leases[0]);
+            let (probes, diagnostics) =
+                prepare_pack_probes(prepared, |d| d, InferenceWorkerSupervisor::for_pack_probe);
+            let registry = discover_pack_launch_bindings_with_budget(
+                probes,
+                diagnostics,
+                GPU_PROVIDER_DISCOVERY_BUDGET,
+            );
+            let (bindings, _) = registry.into_parts();
+            let binding = bindings
+                .into_iter()
+                .next()
+                .expect("authenticated CUDA Hello");
+            assert!(Arc::ptr_eq(&lease, &binding.verified_pack_lease_arc()));
+            let target = binding.backend_target();
+            assert_eq!(target.backend, BackendKind::Cuda);
+            let worker = InferenceWorkerSupervisor::for_pack_binding(binding);
+            let cold = worker.load(artifact.clone(), AccelerationPreference::Gpu);
+            let warm = cold
+                .as_ref()
+                .ok()
+                .map(|_| worker.load(artifact, AccelerationPreference::Gpu));
+            worker.shutdown().unwrap();
+            for (load, reused) in [(cold.unwrap(), false), (warm.unwrap().unwrap(), true)] {
+                assert_eq!(load.diagnostics.warm_reused, reused);
+                let selected = load
+                    .diagnostics
+                    .resolved_acceleration
+                    .selection
+                    .unwrap()
+                    .target;
+                assert_eq!(selected.backend, BackendKind::Cuda);
+                assert_eq!(selected.device_id, target.device_id);
+                assert_eq!(selected.pack, target.pack);
+            }
+        }
+        scratch.cleanup().unwrap();
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]

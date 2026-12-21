@@ -2250,6 +2250,52 @@ pub(crate) mod test_support {
     pub(crate) fn leased_fixture(root: &Path) -> (PackVerifier<'static>, VerifiedPackLease) {
         let source = root.join("source");
         let (verifier, descriptor) = fixture(&source);
+        pin_fixture(root, verifier, descriptor)
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn leased_gpu_fixture(
+        root: &Path,
+        backend: PackBackend,
+    ) -> (PackVerifier<'static>, VerifiedPackLease) {
+        let source = root.join("source");
+        let trust = match backend {
+            PackBackend::Vulkan => signed_vulkan_fixture(&source, b"old signed loader"),
+            PackBackend::Cuda => {
+                let mut manifest = base_manifest();
+                manifest.backend = backend;
+                manifest.pack_id = StoreComponent::new("scribe-cuda").unwrap();
+                manifest.provider = "transcribe-cpp-ggml-cuda".to_owned();
+                let bytes = b"test dependency";
+                let path = "bin/cublas64_12.dll";
+                fs::create_dir_all(source.join("bin")).unwrap();
+                fs::write(source.join(path), bytes).unwrap();
+                manifest.payload.insert(
+                    0,
+                    PayloadEntry {
+                        path: path.into(),
+                        size_bytes: bytes.len() as u64,
+                        sha256: format!("{:x}", Sha256::digest(bytes)),
+                    },
+                );
+                write_signed(&source, manifest)
+            }
+            PackBackend::Metal => unreachable!("Windows fixture"),
+        };
+        let verifier = PackVerifier::new(
+            trust,
+            Compatibility::current(&[PackBackend::Cuda, PackBackend::Vulkan]),
+        );
+        let descriptor = verifier.verify(&source).unwrap();
+        pin_fixture(root, verifier, descriptor)
+    }
+
+    fn pin_fixture(
+        root: &Path,
+        verifier: PackVerifier<'static>,
+        descriptor: VerifiedPack,
+    ) -> (PackVerifier<'static>, VerifiedPackLease) {
+        let source = root.join("source");
         let store_root = root.join("workers/packs");
         let parent = store_root
             .join(descriptor.pack_id.as_str())
@@ -2273,11 +2319,16 @@ pub(crate) mod test_support {
     pub(crate) struct FixtureStore(PathBuf);
 
     impl FixtureStore {
-        fn create() -> io::Result<Self> {
+        pub(crate) fn create() -> io::Result<Self> {
             let nonce = getrandom::u64().map_err(|_| io::Error::other("fixture store nonce"))?;
             let root = std::env::temp_dir().join(format!("sf-{nonce:016x}"));
             fs::create_dir(&root)?;
             Ok(Self(root))
+        }
+
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
         }
 
         pub(crate) fn cleanup(mut self) -> io::Result<()> {
@@ -2319,6 +2370,8 @@ pub(crate) mod test_support {
         let first = FixtureStore::create().unwrap();
         let second = FixtureStore::create().unwrap();
         assert_ne!(first.0, second.0);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert!(first.path().is_dir());
         let interrupted = first.0.clone();
         assert!(interrupted.file_name().unwrap().len() <= 20);
         fs::write(interrupted.join("partial"), b"partial").unwrap();

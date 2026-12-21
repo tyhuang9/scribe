@@ -136,21 +136,22 @@ OS `LongPathsEnabled` policy, which Scribe does not change. This declaration
 does not prove third-party driver/library compatibility, GPU startup success,
 or Auto qualification; those remain separate installed/hardware checks.
 
-## Bounded Windows Vulkan execution path
+## Windows GPU workers in deep directories
 
-Eligible Windows x64 Vulkan packs whose canonical worker or inventory paths
-exceed the conservative 260-UTF-16-unit compatibility budget (including NUL)
-are copied on demand into the app-private local-data `gpu-exec` directory.
-The hierarchy remains `workers/packs/<id>/<version>/<full-digest>`; the complete
-signed manifest, signature, payload and adjacent policy loader are preserved
-byte-for-byte. Short-path Vulkan packs, CUDA, CPU and other platforms keep their
-existing launch paths. This is a third-party path-compatibility mitigation, not
-a diagnosed vendor defect or a guarantee for every possible profile path.
+On Windows x64, Scribe counts UTF-16 units in canonical CUDA and Vulkan worker
+and inventory paths, including the verbatim prefix and terminating NUL.
+When a path exceeds the conservative 260-unit budget, Scribe prepares an
+on-demand copy under the app's local-data `gpu-exec` directory. The hierarchy
+remains `workers/packs/<id>/<version>/<full-digest>`. The complete signed
+manifest, signature, native dependencies and other payload files must match
+byte-for-byte. A signed Vulkan loader mismatch is rejected before copying.
+Short paths, CPU and other platforms keep their existing launch paths.
+The budget is a compatibility precaution. Driver behavior can vary.
 
 The original bundled catalog and discovery epoch ledger remain authoritative.
 The execution store is never enumerated as a catalog and never uses the global
 activation/rollback pointer. Each returned execution lease retains its original
-bundled source; both exact trees are reverified with the same current trust and
+bundled source. Both exact trees are reverified with the same current trust and
 compatibility policy before launch. Existing copies are reverified, never
 blindly reused or overwritten when corrupt. Previous immutable copies remain
 on disk but cannot authorize a pack absent from the current bundled discovery.
@@ -160,15 +161,25 @@ admission, on provider-cache misses, before the provider's ten-second deadline.
 It requires no download, separate GPU installation, alias, registry change or
 elevation. A first copy adds local disk use and preparation time. Long/redirected
 profiles, insufficient space, unsafe roots or a destination still over budget
-fail with path-free execution diagnostics; there is no TEMP/global-directory
+fail with path-free execution diagnostics. There is no TEMP/global-directory
 fallback or retry of the known-overlong original path. These local failures do
 not quarantine GPU hardware. Existing strict GPU and CPU-safe Auto semantics
 are unchanged. Actual installed long-path GPU startup and end-to-end hardware
-qualification remain required; source tests do not establish runtime efficacy.
+qualification remain required.
 The opt-in diagnostic pack probe additionally requires the separate final
 `--ack-local-execution-copies` flag before creating/reusing these execution
 copies. Its existing security-record acknowledgement alone never grants that
-side effect; overlong candidates are skipped with a categorical diagnostic.
+side effect. Overlong candidates are skipped with a categorical diagnostic.
+
+For the opt-in CUDA hardware check, use a disposable Windows development
+bundle with one compatible production-trusted CUDA pack under a long path.
+Set `SCRIBE_LONG_CUDA_BUNDLE` to the absolute directory containing the catalog
+and `SCRIBE_TRANSCRIBE_CPP_GGUF` to the catalog Base English GGUF. Run
+`cargo test --locked --offline --release --bin local-transcriber --features windows-gpu-capture-observation -- --exact onnx_worker::tests::long_path_cuda_manual_worker_keeps_verified_model_warm --ignored --test-threads=1`.
+Require exactly one passing test. This uses the normal local epoch records,
+a fresh test-owned execution directory and no audio. It checks the verified
+copy, authenticated Hello and cold then warm model load on the same device.
+The test cleans its copy. Remove the disposable input bundle after testing.
 
 ## Stage 5 Windows Auto qualification
 
@@ -361,9 +372,9 @@ is `lp-e4238ea-r1`; its complete tuple and the CPU digest are pinned in the
 canonical policy. The additional exact tuples let a future desktop test its
 launcher and exit diagnostics without rebuilding or relabeling the unchanged
 workers. The consumer keeps its actual desktop source identity; the workers
-retain their e423 origin. The observed long-path GPU startup failure remains
-unresolved, so this compatibility mapping is not a claim that the manifest
-fixed it. LOCAL describes intended use and publication status, not a runtime
+retain their e423 origin. The manifest alone does not establish long-path
+GPU startup. The execution directory policy above applies to these packs too.
+LOCAL describes intended use and publication status, not a runtime
 enforcement boundary: every Windows x64 consumer compiled from this source
 contains these exact approvals, including ordinary inference-only sessions.
 This bounded CPU/CUDA/Vulkan diagnostic mapping does not make the table a

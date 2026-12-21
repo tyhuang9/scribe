@@ -575,6 +575,30 @@ pub(crate) fn prepare_pack_execution_with_permission(
     discovery
 }
 
+/// Exercise production catalog, trust and epoch admission while confining
+/// the manual test's execution copies to a fresh, test-owned directory.
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+pub(crate) fn prepare_long_cuda_test_bundle(
+    bundle: &Path,
+    scratch: &manifest::test_support::FixtureStore,
+) -> PackLeaseDiscovery {
+    let mut discovery = discover_pack_leases_from_install_root(bundle);
+    discovery
+        .leases
+        .retain(|lease| lease.verified_pack().backend == manifest::PackBackend::Cuda);
+    assert_eq!(discovery.leases.len(), 1, "expected one approved CUDA pack");
+    assert!(execution_path::needs_preparation(&discovery));
+    let prepared = execution_path::prepare_with_permission(discovery, true, |discovery| {
+        let admitted = enforce_production_discovery_epochs(discovery);
+        execution_path::prepare_with_root(admitted, Some(scratch.path()))
+    });
+    let prepared = enforce_production_discovery_epochs(prepared);
+    assert_eq!(prepared.leases.len(), 1, "CUDA copy must verify");
+    assert!(prepared.leases[0].has_execution_source());
+    assert!(!execution_path::needs_preparation(&prepared));
+    prepared
+}
+
 impl PackLeaseDiscovery {
     pub(crate) fn diagnostic_summary(&self) -> String {
         diagnostic_summary(&self.diagnostics)

@@ -56,9 +56,9 @@ Collector builds also expose a narrower, probe-only command:
 The security-record acknowledgement is required because
 ordinary production pack discovery may create or update Scribe's local GPU
 security-epoch record and lock file. The only optional argument is the final
-`--ack-local-execution-copies`: it separately permits creating/reusing verified
-app-private execution copies for overlong Windows Vulkan paths. Without it,
-those candidates are rejected before execution-cache IO; short-path candidates
+`--ack-local-execution-copies`. It separately permits creating or reusing verified
+app-private execution copies for overlong Windows CUDA or Vulkan paths. Without it,
+those candidates are rejected before execution-cache IO. Short-path candidates
 remain eligible. No execution-copy permission is implied by the security-record
 acknowledgement alone. Preparation precedes the provider deadline and is not
 GPU hardware qualification. The command accepts no pack root, worker
