@@ -414,6 +414,10 @@ const PACK_CATALOG_NAME: &str = "worker-pack-catalog.json";
 const MAX_PACK_CATALOG_BYTES: u64 = 512 * 1024;
 const MAX_PRODUCTION_PACKS: usize = 8;
 
+#[cfg(windows)]
+const WINDOWS_PACK_BACKENDS: &[manifest::PackBackend] =
+    &[manifest::PackBackend::Cuda, manifest::PackBackend::Vulkan];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PackDiscoveryIssue {
     UnsupportedPlatform,
@@ -1068,7 +1072,7 @@ fn verify_catalog_entries(
     catalog_generation: String,
 ) -> PackLeaseDiscovery {
     #[cfg(windows)]
-    let allowed = &[manifest::PackBackend::Cuda, manifest::PackBackend::Vulkan][..];
+    let allowed = WINDOWS_PACK_BACKENDS;
     #[cfg(target_os = "macos")]
     let allowed = &[manifest::PackBackend::Metal][..];
     let verifier = manifest::PackVerifier::new(
@@ -1452,6 +1456,37 @@ fn read_bounded_catalog(
     })
 }
 
+fn verify_pack_for_staging(
+    root: &Path,
+    trust: &dyn manifest::TrustRoot,
+) -> anyhow::Result<manifest::VerifiedPack> {
+    #[cfg(windows)]
+    {
+        // Staging also accepts source trees outside the immutable store. Pin
+        // their existing directory chain and retain the authenticated files
+        // through the same loader check used immediately before launch.
+        let verifier = manifest::PackVerifier::new(
+            trust,
+            manifest::Compatibility::current(WINDOWS_PACK_BACKENDS),
+        );
+        let lease = verifier.verify_pinned(store::pin_existing_pack_source(root)?)?;
+        crate::windows_vulkan_loader::validate_verified_pack_loader(&lease)?;
+        Ok(lease.verified_pack().clone())
+    }
+    #[cfg(not(windows))]
+    {
+        let verifier = manifest::PackVerifier::new(
+            trust,
+            manifest::Compatibility::current(&[
+                manifest::PackBackend::Cuda,
+                manifest::PackBackend::Vulkan,
+                manifest::PackBackend::Metal,
+            ]),
+        );
+        Ok(verifier.verify(root)?)
+    }
+}
+
 /// Private packaging entrypoint. Non-empty declarations require a compatible
 /// pack signed by the embedded project key and an exact verified inventory.
 /// This does not admit a backend to Auto or authorize release publication.
@@ -1466,15 +1501,7 @@ pub(crate) fn maybe_run_pack_verifier() -> Option<i32> {
         return Some(2);
     }
     let root = std::path::PathBuf::from(&arguments[1]);
-    let verifier = manifest::PackVerifier::new(
-        &manifest::ProductionTrustRoot,
-        manifest::Compatibility::current(&[
-            manifest::PackBackend::Cuda,
-            manifest::PackBackend::Vulkan,
-            manifest::PackBackend::Metal,
-        ]),
-    );
-    match verifier.verify(&root) {
+    match verify_pack_for_staging(&root, &manifest::ProductionTrustRoot) {
         Ok(descriptor) => match serde_json::to_string(&descriptor) {
             Ok(serialized) => {
                 println!("{serialized}");
@@ -2393,6 +2420,126 @@ mod tests {
             "the cache remains bounded to one catalog"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn signed_vulkan_staging_fixture(
+        root: &std::path::Path,
+        loader: &[u8],
+    ) -> &'static dyn super::manifest::TrustRoot {
+        use super::manifest::test_support::{base_manifest, write_signed};
+        use sha2::{Digest, Sha256};
+
+        let mut manifest = base_manifest();
+        let path = "bin/vulkan-1.dll";
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join(path), loader).unwrap();
+        manifest.payload.insert(
+            0,
+            super::manifest::PayloadEntry {
+                path: path.to_owned(),
+                size_bytes: loader.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(loader)),
+            },
+        );
+        write_signed(root, manifest)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_staging_rejects_signed_vulkan_pack_without_current_loader() {
+        use super::manifest::PackVerificationError;
+        use super::manifest::test_support::{base_manifest, temp_root, write_signed};
+
+        let root = temp_root("staging-loader");
+        let trust = write_signed(&root, base_manifest());
+        let missing = super::verify_pack_for_staging(&root, trust);
+
+        let path = "bin/vulkan-1.dll";
+        let trust = signed_vulkan_staging_fixture(&root, b"old policy loader");
+        let stale = super::verify_pack_for_staging(&root, trust);
+        // Authenticate the entire inventory before attributing a rejection
+        // to an otherwise valid pack's loader compatibility.
+        std::fs::write(root.join(path), b"bad policy loader").unwrap();
+        let tampered = super::verify_pack_for_staging(&root, trust);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(missing.unwrap_err().to_string().contains("omitted"));
+        assert!(
+            stale
+                .unwrap_err()
+                .is::<crate::windows_vulkan_loader::SignedLoaderIdentityMismatch>()
+        );
+        assert!(matches!(
+            tampered.unwrap_err().downcast_ref::<PackVerificationError>(),
+            Some(PackVerificationError::PayloadDigestMismatch(name)) if name == path
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires SCRIBE_TEST_VULKAN_POLICY_LOADER pointing to the reviewed DLL"]
+    fn windows_staging_accepts_exact_policy_loader_without_loading_it() {
+        use std::io::Read;
+
+        let path = std::path::PathBuf::from(
+            std::env::var_os("SCRIBE_TEST_VULKAN_POLICY_LOADER").expect("missing loader path"),
+        );
+        assert!(path.is_absolute());
+        let mut bytes = Vec::new();
+        super::manifest::open_regular_no_follow(&path)
+            .unwrap()
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert!(bytes.len() <= 4 * 1024 * 1024);
+        let root = super::manifest::test_support::temp_root("staging-reviewed-loader");
+        let trust = signed_vulkan_staging_fixture(&root, &bytes);
+        let result = super::verify_pack_for_staging(&root, trust);
+        std::fs::remove_dir_all(&root).unwrap();
+        let descriptor = result.unwrap();
+        assert_eq!(descriptor.backend, PackBackend::Vulkan);
+        assert_eq!(descriptor.root, root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_staging_matches_discovery_backends_and_preserves_cuda_descriptor() {
+        use super::manifest::test_support::{base_manifest, temp_root, write_signed};
+        use super::manifest::{Compatibility, PackVerificationError, PackVerifier};
+
+        let root = temp_root("staging-backends");
+        let mut manifest = base_manifest();
+        manifest.backend = PackBackend::Cuda;
+        manifest.pack_id = super::manifest::StoreComponent::new("scribe-cuda").unwrap();
+        manifest.provider = "scribe-cuda".to_owned();
+        let trust = write_signed(&root, manifest.clone());
+        let expected = PackVerifier::new(trust, Compatibility::current(&[PackBackend::Cuda]))
+            .verify(&root)
+            .unwrap();
+        let cuda = super::verify_pack_for_staging(&root, trust);
+        let through_parent = super::verify_pack_for_staging(&root.join("bin/.."), trust);
+        let untrusted =
+            super::verify_pack_for_staging(&root, &super::manifest::ProductionTrustRoot);
+        manifest.backend = PackBackend::Metal;
+        manifest.pack_id = super::manifest::StoreComponent::new("scribe-metal").unwrap();
+        manifest.provider = "scribe-metal".to_owned();
+        let trust = write_signed(&root, manifest);
+        let metal = super::verify_pack_for_staging(&root, trust);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(cuda.unwrap(), expected);
+        assert!(through_parent.is_err());
+        assert!(matches!(
+            untrusted
+                .unwrap_err()
+                .downcast_ref::<PackVerificationError>(),
+            Some(PackVerificationError::UnknownKey)
+        ));
+        assert!(matches!(
+            metal.unwrap_err().downcast_ref::<PackVerificationError>(),
+            Some(PackVerificationError::BackendMismatch)
+        ));
     }
 
     #[cfg(windows)]
