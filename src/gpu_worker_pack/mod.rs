@@ -6,6 +6,8 @@
 //! Auto remains default-denied to every GPU pack.
 
 mod device_release_epoch;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod execution_path;
 pub(crate) mod health;
 pub(crate) mod manifest;
 pub(crate) mod store;
@@ -425,6 +427,9 @@ pub(crate) enum PackDiscoveryIssue {
     CatalogRejected,
     EntryIncompatible,
     PackRootRejected,
+    ExecutionCopyNotAcknowledged,
+    ExecutionPathRejected,
+    ExecutionStoreRejected,
     SignatureOrInventoryRejected,
     CatalogInventoryMismatch,
     SecurityEpochStateRejected,
@@ -488,6 +493,15 @@ impl PackDiscoveryDiagnostic {
             PackDiscoveryIssue::PackRootRejected => {
                 format!("{subject} immutable root was rejected")
             }
+            PackDiscoveryIssue::ExecutionCopyNotAcknowledged => {
+                format!("{subject} requires explicit local execution-copy acknowledgement")
+            }
+            PackDiscoveryIssue::ExecutionPathRejected => {
+                format!("{subject} has no supported private execution path")
+            }
+            PackDiscoveryIssue::ExecutionStoreRejected => {
+                format!("{subject} verified execution copy was rejected")
+            }
             PackDiscoveryIssue::SignatureOrInventoryRejected => {
                 format!("{subject} signature or installed inventory was rejected")
             }
@@ -530,6 +544,59 @@ pub(crate) struct PackLeaseDiscovery {
     pub(crate) leases: Vec<Arc<manifest::VerifiedPackLease>>,
     pub(crate) diagnostics: Vec<PackDiscoveryDiagnostic>,
     pub(crate) catalog_generation: Option<String>,
+}
+
+/// Called only after route eligibility/pins and cache-miss admission, before
+/// starting the provider deadline. Discovery remains the bundled catalog's.
+pub(crate) fn prepare_pack_execution(discovery: PackLeaseDiscovery) -> PackLeaseDiscovery {
+    prepare_pack_execution_with_permission(discovery, true)
+}
+
+pub(crate) fn prepare_pack_execution_with_permission(
+    discovery: PackLeaseDiscovery,
+    allow_execution_copy: bool,
+) -> PackLeaseDiscovery {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        if execution_path::needs_preparation(&discovery) {
+            return execution_path::prepare_with_permission(
+                discovery,
+                allow_execution_copy,
+                |discovery| {
+                    let discovery = enforce_production_discovery_epochs(discovery);
+                    let prepared = execution_path::prepare(discovery);
+                    enforce_production_discovery_epochs(prepared)
+                },
+            );
+        }
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let _ = allow_execution_copy;
+    discovery
+}
+
+/// Exercise production catalog, trust and epoch admission while confining
+/// the manual test's execution copies to a fresh, test-owned directory.
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+pub(crate) fn prepare_long_cuda_test_bundle(
+    bundle: &Path,
+    scratch: &manifest::test_support::FixtureStore,
+) -> PackLeaseDiscovery {
+    let mut discovery = discover_pack_leases_from_install_root(bundle);
+    discovery
+        .leases
+        .retain(|lease| lease.verified_pack().backend == manifest::PackBackend::Cuda);
+    assert_eq!(discovery.leases.len(), 1, "expected one approved CUDA pack");
+    assert!(execution_path::needs_preparation(&discovery));
+    let prepared = execution_path::prepare_with_permission(discovery, true, |discovery| {
+        let admitted = enforce_production_discovery_epochs(discovery);
+        execution_path::prepare_with_root(admitted, Some(scratch.path()))
+    });
+    let prepared = enforce_production_discovery_epochs(prepared);
+    assert_eq!(prepared.leases.len(), 1, "CUDA copy must verify");
+    assert!(prepared.leases[0].has_execution_source());
+    assert!(!execution_path::needs_preparation(&prepared));
+    prepared
 }
 
 impl PackLeaseDiscovery {
