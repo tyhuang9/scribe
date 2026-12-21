@@ -478,6 +478,8 @@ try {
             'onnx_worker::windows_supervision_fault_tests::native_startup_timeout_retires_child',
             'onnx_worker::windows_supervision_fault_tests::native_startup_cancellation_retires_child',
             'onnx_worker::tests::provider_discovery_discards_all_bindings_when_probe_retirement_fails',
+            'onnx_worker::tests::incompatible_vulkan_loader_keeps_the_same_cuda_supervisor_after_probe_backoff',
+            'onnx_worker::tests::mixed_gpu_probe_failure_retries_without_discarding_healthy_routes',
             'onnx_worker::tests::retirement_failure_route_switch_retains_owner',
             'onnx_worker::tests::retirement_failure_retire_active_retains_owner',
             'onnx_worker::tests::retirement_failure_authority_rejection_retains_owner',

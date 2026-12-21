@@ -10103,6 +10103,12 @@ struct PendingPackProbe {
     supervisor: InferenceWorkerSupervisor,
 }
 
+#[cfg(windows)]
+fn is_vulkan_loader_mismatch(backend: PackBackend, error: &anyhow::Error) -> bool {
+    backend == PackBackend::Vulkan
+        && error.is::<crate::windows_vulkan_loader::SignedLoaderIdentityMismatch>()
+}
+
 fn discover_pack_launch_bindings_with_budget(
     probes: Vec<PendingPackProbe>,
     mut diagnostics: Vec<crate::gpu_worker_pack::PackDiscoveryDiagnostic>,
@@ -10156,6 +10162,17 @@ fn discover_pack_launch_bindings_with_budget(
                         bindings.push(binding);
                     }
                 }
+            }
+            #[cfg(windows)]
+            Err(error)
+                if deadline.remaining().is_ok()
+                    && is_vulkan_loader_mismatch(probe.backend, &error) =>
+            {
+                diagnostics.push(PackDiscoveryDiagnostic::pack(
+                    PackDiscoveryIssue::VulkanLoaderIdentityMismatch,
+                    &probe.pack_id,
+                    probe.backend,
+                ));
             }
             Err(_) => diagnostics.push(PackDiscoveryDiagnostic::pack(
                 PackDiscoveryIssue::ProviderProbeRejected,
@@ -10293,6 +10310,9 @@ fn probe_issue(issue: crate::gpu_worker_pack::PackDiscoveryIssue) -> GpuPackProb
         PackDiscoveryIssue::ReleaseAuthorityRejected => GpuPackProbeIssue::ReleaseAuthorityRejected,
         PackDiscoveryIssue::NotAutoQualified => GpuPackProbeIssue::NotAutoQualified,
         PackDiscoveryIssue::AutoPowerPolicyExcluded => GpuPackProbeIssue::AutoPowerPolicyExcluded,
+        PackDiscoveryIssue::VulkanLoaderIdentityMismatch => {
+            GpuPackProbeIssue::VulkanLoaderIdentityMismatch
+        }
         PackDiscoveryIssue::ProviderProbeRejected => GpuPackProbeIssue::ProviderProbeRejected,
         PackDiscoveryIssue::DriverVersionUnavailable => GpuPackProbeIssue::DriverVersionUnavailable,
     }
@@ -10304,10 +10324,7 @@ fn probe_failure_issue(
     stage: GpuPackProbeStage,
     error: &anyhow::Error,
 ) -> GpuPackProbeIssue {
-    if backend == PackBackend::Vulkan
-        && stage == GpuPackProbeStage::Launch
-        && error.is::<crate::windows_vulkan_loader::SignedLoaderIdentityMismatch>()
-    {
+    if stage == GpuPackProbeStage::Launch && is_vulkan_loader_mismatch(backend, error) {
         GpuPackProbeIssue::VulkanLoaderIdentityMismatch
     } else {
         GpuPackProbeIssue::ProviderProbeRejected
@@ -10318,12 +10335,12 @@ fn probe_failure_issue(
 fn probe_pack_diagnostic(
     diagnostic: crate::gpu_worker_pack::PackDiscoveryDiagnostic,
 ) -> GpuPackProbeDiagnostic {
-    let stage = if diagnostic.issue
-        == crate::gpu_worker_pack::PackDiscoveryIssue::DriverVersionUnavailable
-    {
-        GpuPackProbeStage::DriverIdentity
-    } else {
-        GpuPackProbeStage::PackCatalog
+    use crate::gpu_worker_pack::PackDiscoveryIssue;
+
+    let stage = match diagnostic.issue {
+        PackDiscoveryIssue::DriverVersionUnavailable => GpuPackProbeStage::DriverIdentity,
+        PackDiscoveryIssue::VulkanLoaderIdentityMismatch => GpuPackProbeStage::Launch,
+        _ => GpuPackProbeStage::PackCatalog,
     };
     GpuPackProbeDiagnostic {
         stage,
@@ -10908,6 +10925,8 @@ fn verified_gpu_route_catalog(
     discovery_fingerprint: String,
 ) -> VerifiedGpuRouteCatalog {
     let (bindings, diagnostics) = registry.into_parts();
+    // A signed loader mismatch is fixed for this build and pack. Periodic
+    // rediscovery would evict a healthy sibling without changing that result.
     let provider_probe_incomplete = diagnostics.iter().any(|diagnostic| {
         matches!(
             diagnostic.issue,
@@ -25381,6 +25400,118 @@ mod tests {
             ),
             GpuRouteCatalogLookup::Probe
         ));
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn incompatible_vulkan_loader_keeps_the_same_cuda_supervisor_after_probe_backoff() {
+        use crate::gpu_worker_pack::manifest::test_support::{
+            lease_existing_fixture, signed_vulkan_fixture, temp_root,
+        };
+        use crate::gpu_worker_pack::{
+            PackDiscoveryDiagnostic, PackDiscoveryIssue, PackLeaseDiscovery, ProductionPackRegistry,
+        };
+
+        // Run the real bounded resolver on signed but incompatible bytes. No
+        // child can launch, and the error must survive the launch thread.
+        let source = temp_root("stale-vulkan");
+        signed_vulkan_fixture(&source, b"older policy loader");
+        let (owner, lease) = lease_existing_fixture(&source).unwrap();
+        std::fs::remove_dir_all(source).unwrap();
+        let (rejected, issues) = discover_production_pack_launch_bindings(PackLeaseDiscovery {
+            leases: vec![Arc::new(lease)],
+            diagnostics: Vec::new(),
+            catalog_generation: Some("fixture".to_owned()),
+        })
+        .into_parts();
+        assert!(rejected.is_empty());
+        owner.cleanup().unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(
+            issues[0].issue,
+            PackDiscoveryIssue::VulkanLoaderIdentityMismatch
+        );
+        #[cfg(feature = "windows-gpu-capture-observation")]
+        {
+            let observed = probe_pack_diagnostic(issues[0].clone());
+            assert_eq!(observed.stage, GpuPackProbeStage::Launch);
+            assert_eq!(
+                observed.issue,
+                GpuPackProbeIssue::VulkanLoaderIdentityMismatch
+            );
+        }
+
+        let now = Instant::now();
+        let later = now + GPU_PROVIDER_PROBE_BACKOFF * 2;
+        let mut cache = GpuRouteCatalogCache::default();
+        let rejected_only = ProductionPackRegistry::empty().with_diagnostics(issues.clone());
+        cache.record_probe(
+            verified_gpu_route_catalog(rejected_only, "single".to_owned()),
+            now,
+        );
+        assert!(matches!(
+            cache.lookup("single", now),
+            GpuRouteCatalogLookup::Backoff(Some(_))
+        ));
+        assert!(matches!(
+            cache.lookup("single", later),
+            GpuRouteCatalogLookup::Probe
+        ));
+
+        let cuda = foreign_signed_gpu_session_fixture(foreign_gpu_session_specs()[0]);
+        let retained = {
+            for transient in [
+                PackDiscoveryIssue::ProviderProbeRejected,
+                PackDiscoveryIssue::DriverVersionUnavailable,
+            ] {
+                let mut mixed = issues.clone();
+                mixed.push(PackDiscoveryDiagnostic::catalog(transient));
+                let registry = ProductionPackRegistry::from_launch_bindings(
+                    bind_pack_hello(&cuda.context, &cuda.capability).unwrap(),
+                )
+                .with_diagnostics(mixed);
+                cache.record_probe(
+                    verified_gpu_route_catalog(registry, "mixed".to_owned()),
+                    now,
+                );
+                assert!(matches!(
+                    cache.lookup("mixed", later),
+                    GpuRouteCatalogLookup::Probe
+                ));
+            }
+            let registry = ProductionPackRegistry::from_launch_bindings(
+                bind_pack_hello(&cuda.context, &cuda.capability).unwrap(),
+            )
+            .with_diagnostics(issues.clone());
+            let catalog = verified_gpu_route_catalog(registry, "mixed".to_owned());
+            assert_eq!(catalog.routes.len(), 1);
+            assert_eq!(catalog.routes[0].provider, WorkerProvider::Cuda);
+            let supervisor = catalog.routes[0].supervisor.clone();
+            cache.record_probe(catalog, now);
+            let retained = matches!(
+                cache.lookup("mixed", later),
+                GpuRouteCatalogLookup::Successful(cached)
+                    if InferenceWorkerRegistry::same_supervisor(&supervisor, &cached.routes[0].supervisor)
+            );
+            assert!(matches!(
+                cache.lookup("changed", later),
+                GpuRouteCatalogLookup::Probe
+            ));
+            assert!(cache.grant_explicit_probe_retry("mixed", later));
+            assert!(matches!(
+                cache.lookup("mixed", later),
+                GpuRouteCatalogLookup::Probe
+            ));
+            retained
+        };
+        let root = cuda.root.clone();
+        drop(cache);
+        drop(cuda);
+        remove_foreign_gpu_session_fixture(root);
+        assert!(retained, "a fixed loader mismatch must not evict warm CUDA");
+        let summary = issues[0].safe_summary();
+        assert!(summary.contains("Vulkan") && summary.contains("loader"));
+        assert!(!summary.contains("older policy loader"));
     }
 
     #[test]
