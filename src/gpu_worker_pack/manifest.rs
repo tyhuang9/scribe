@@ -2158,6 +2158,23 @@ pub(crate) mod test_support {
         }))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn signed_vulkan_fixture(root: &Path, loader: &[u8]) -> &'static FixtureTrustRoot {
+        let mut manifest = base_manifest();
+        let path = "bin/vulkan-1.dll";
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join(path), loader).unwrap();
+        manifest.payload.insert(
+            0,
+            PayloadEntry {
+                path: path.to_owned(),
+                size_bytes: loader.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(loader)),
+            },
+        );
+        write_signed(root, manifest)
+    }
+
     pub(crate) fn fixture(root: &Path) -> (PackVerifier<'static>, VerifiedPack) {
         let trust = write_signed(root, base_manifest());
         let verifier = PackVerifier::new(

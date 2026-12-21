@@ -27,6 +27,12 @@ packs for publication.
   including earlier successes. Auto retains CPU fallback. Explicit GPU reports
   the probe rejection. An ordinary probe failure with successful retirement
   still allows other providers within the same discovery budget.
+- When a verified Vulkan pack specifies a loader that differs from the desktop
+  pin, discovery rejects that pack before launch and reports the incompatibility.
+  A healthy CUDA model can stay warm across the provider retry interval. A
+  changed discovery fingerprint or explicit retry still triggers discovery.
+  Empty results, transient probe failures, and missing driver versions retain
+  their usual retry behavior.
 - Explicit `GPU` tries at most four verified GPU routes, advances only after a
   pre-output provider/worker failure, and never falls back to CPU. Cancellation,
   invalid input, model corruption, decode/content failure, and partial output

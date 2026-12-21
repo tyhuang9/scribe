@@ -432,6 +432,8 @@ pub(crate) enum PackDiscoveryIssue {
     ReleaseAuthorityRejected,
     NotAutoQualified,
     AutoPowerPolicyExcluded,
+    #[cfg(windows)]
+    VulkanLoaderIdentityMismatch,
     ProviderProbeRejected,
     DriverVersionUnavailable,
 }
@@ -506,6 +508,12 @@ impl PackDiscoveryDiagnostic {
             }
             PackDiscoveryIssue::AutoPowerPolicyExcluded => {
                 format!("{subject} cannot select a battery-eligible GPU for Auto")
+            }
+            #[cfg(windows)]
+            PackDiscoveryIssue::VulkanLoaderIdentityMismatch => {
+                format!(
+                    "{subject} has an incompatible loader. Update Scribe and its worker packs together"
+                )
             }
             PackDiscoveryIssue::ProviderProbeRejected => {
                 format!("{subject} provider probe was rejected")
@@ -2424,29 +2432,6 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn signed_vulkan_staging_fixture(
-        root: &std::path::Path,
-        loader: &[u8],
-    ) -> &'static dyn super::manifest::TrustRoot {
-        use super::manifest::test_support::{base_manifest, write_signed};
-        use sha2::{Digest, Sha256};
-
-        let mut manifest = base_manifest();
-        let path = "bin/vulkan-1.dll";
-        std::fs::create_dir_all(root.join("bin")).unwrap();
-        std::fs::write(root.join(path), loader).unwrap();
-        manifest.payload.insert(
-            0,
-            super::manifest::PayloadEntry {
-                path: path.to_owned(),
-                size_bytes: loader.len() as u64,
-                sha256: format!("{:x}", Sha256::digest(loader)),
-            },
-        );
-        write_signed(root, manifest)
-    }
-
-    #[cfg(windows)]
     #[test]
     fn windows_staging_rejects_signed_vulkan_pack_without_current_loader() {
         use super::manifest::PackVerificationError;
@@ -2457,7 +2442,8 @@ mod tests {
         let missing = super::verify_pack_for_staging(&root, trust);
 
         let path = "bin/vulkan-1.dll";
-        let trust = signed_vulkan_staging_fixture(&root, b"old policy loader");
+        let trust =
+            super::manifest::test_support::signed_vulkan_fixture(&root, b"old policy loader");
         let stale = super::verify_pack_for_staging(&root, trust);
         // Authenticate the entire inventory before attributing a rejection
         // to an otherwise valid pack's loader compatibility.
@@ -2495,7 +2481,7 @@ mod tests {
             .unwrap();
         assert!(bytes.len() <= 4 * 1024 * 1024);
         let root = super::manifest::test_support::temp_root("staging-reviewed-loader");
-        let trust = signed_vulkan_staging_fixture(&root, &bytes);
+        let trust = super::manifest::test_support::signed_vulkan_fixture(&root, &bytes);
         let result = super::verify_pack_for_staging(&root, trust);
         std::fs::remove_dir_all(&root).unwrap();
         let descriptor = result.unwrap();
