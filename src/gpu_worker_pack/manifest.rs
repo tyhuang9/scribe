@@ -2386,6 +2386,26 @@ pub(crate) mod test_support {
     pub(crate) fn lease_existing_fixture(
         source: &Path,
     ) -> Result<(FixtureStore, VerifiedPackLease), PackVerificationError> {
+        let owner = FixtureStore::create()?;
+        let lease = lease_fixture_at(source, &owner.0)?;
+        Ok((owner, lease))
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn lease_deep_fixture(
+        source: &Path,
+        owner: &FixtureStore,
+    ) -> Result<VerifiedPackLease, PackVerificationError> {
+        // Keep both components below the Windows component limit, even on
+        // hosts with a short TEMP. Execution copies live alongside this tree.
+        let deep_store = owner.path().join("x".repeat(100)).join("y".repeat(100));
+        lease_fixture_at(source, &deep_store)
+    }
+
+    fn lease_fixture_at(
+        source: &Path,
+        store: &Path,
+    ) -> Result<VerifiedPackLease, PackVerificationError> {
         let key_pair =
             Ed25519KeyPair::from_seed_unchecked(&TEST_SEED).expect("fixture Ed25519 seed is valid");
         let trust = Box::leak(Box::new(FixtureTrustRoot {
@@ -2405,9 +2425,7 @@ pub(crate) mod test_support {
         let manifest_bytes =
             fs::read(source.join(MANIFEST_NAME)).map_err(PackVerificationError::Io)?;
         let manifest: PackManifest = parse_canonical_json(&manifest_bytes, "manifest")?;
-        let owner = FixtureStore::create()?;
-        let destination = owner
-            .0
+        let destination = store
             .join(descriptor.pack_id.as_str())
             .join(descriptor.pack_version.as_str())
             .join(&descriptor.pack_digest);
@@ -2422,7 +2440,7 @@ pub(crate) mod test_support {
             }
             fs::copy(source.join(relative), destination_file).map_err(PackVerificationError::Io)?;
         }
-        let canonical_store = fs::canonicalize(&owner.0).map_err(PackVerificationError::Io)?;
+        let canonical_store = fs::canonicalize(store).map_err(PackVerificationError::Io)?;
         let pinned = PinnedPackRoot::open(
             &canonical_store,
             [&descriptor.pack_id, &descriptor.pack_version],
@@ -2430,7 +2448,7 @@ pub(crate) mod test_support {
         )?;
         let mut lease = verifier.verify_pinned(pinned)?;
         lease.test_reverification_trust = Some(trust);
-        Ok((owner, lease))
+        Ok(lease)
     }
 }
 

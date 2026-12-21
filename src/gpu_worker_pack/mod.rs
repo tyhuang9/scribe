@@ -599,6 +599,31 @@ pub(crate) fn prepare_long_cuda_test_bundle(
     prepared
 }
 
+/// Use the real loader checks and execution store, scoped to the fixture's
+/// temporary tree. Fixture keys never participate in production discovery.
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+pub(crate) fn prepare_deep_vulkan_fixture(
+    source: &Path,
+    owner: &manifest::test_support::FixtureStore,
+) -> PackLeaseDiscovery {
+    let lease = manifest::test_support::lease_deep_fixture(source, owner).unwrap();
+    assert_eq!(lease.verified_pack().backend, manifest::PackBackend::Vulkan);
+    let discovery = PackLeaseDiscovery {
+        leases: vec![Arc::new(lease)],
+        diagnostics: Vec::new(),
+        catalog_generation: None,
+    };
+    assert!(execution_path::needs_preparation(&discovery));
+    let prepared = execution_path::prepare_with_permission(discovery, true, |admitted| {
+        execution_path::prepare_with_root(admitted, Some(owner.path()))
+    });
+    assert!(!execution_path::needs_preparation(&prepared));
+    for lease in &prepared.leases {
+        assert!(lease.has_execution_source());
+    }
+    prepared
+}
+
 impl PackLeaseDiscovery {
     pub(crate) fn diagnostic_summary(&self) -> String {
         diagnostic_summary(&self.diagnostics)
@@ -2528,6 +2553,28 @@ mod tests {
             tampered.unwrap_err().downcast_ref::<PackVerificationError>(),
             Some(PackVerificationError::PayloadDigestMismatch(name)) if name == path
         ));
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn deep_vulkan_fixture_rejects_stale_loader_before_copy_and_cleans_up() {
+        use super::manifest::test_support::{FixtureStore, signed_vulkan_fixture};
+        let source = FixtureStore::create().unwrap();
+        signed_vulkan_fixture(source.path(), b"not the reviewed loader");
+        let scratch = FixtureStore::create().unwrap();
+        let root = scratch.path().to_owned();
+        let rejected = super::prepare_deep_vulkan_fixture(source.path(), &scratch);
+        assert!(rejected.leases.is_empty());
+        assert_eq!(rejected.diagnostics.len(), 1);
+        assert_eq!(
+            rejected.diagnostics[0].issue,
+            super::PackDiscoveryIssue::VulkanLoaderIdentityMismatch
+        );
+        assert!(!root.join("workers").exists());
+        assert!(!root.join("state").exists());
+        drop(scratch);
+        assert!(!root.try_exists().unwrap());
+        source.cleanup().unwrap();
     }
 
     #[cfg(windows)]

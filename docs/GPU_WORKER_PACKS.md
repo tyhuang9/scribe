@@ -861,6 +861,16 @@ cargo test --locked --offline --bin local-transcriber --features inference-worke
 ```
 
 For Vulkan, substitute `verified_vulkan_fixture_pack_scif_model_hardware_smoke`.
+On Windows x64, repeat with
+`verified_deep_vulkan_fixture_pack_scif_model_hardware_smoke` to test the
+overlong-path case with the same inputs. This test creates a deep signed
+fixture tree and a separate verified execution copy inside one disposable
+store. It requires the reviewed loader, verifies that the authenticated
+binding retains the prepared lease and checks the same known phrase,
+warm reuse and zero CPU launches. Use a short local test temp directory so
+the execution copy fits. The fixture uses test trust only and never opens
+the installed GPU cache. It does not qualify a release or enable Auto.
+
 Do not add CUDA or Vulkan compile-time features to this parent harness: GPU
 libraries belong only in the selected external worker. The temporary store
 uses a short, exclusively created root under the test process's temp directory
