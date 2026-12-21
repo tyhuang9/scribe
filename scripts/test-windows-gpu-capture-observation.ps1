@@ -43,6 +43,7 @@ try {
     if ($NativeArchiveDirectory) { $env:SHERPA_ONNX_ARCHIVE_DIR = [IO.Path]::GetFullPath($NativeArchiveDirectory) }
 
     & (Join-Path $PSScriptRoot 'test-windows-gpu-capture-runner-contract.ps1')
+    & (Join-Path $PSScriptRoot 'test-windows-vulkan-evidence.ps1')
 
     foreach ($script in @($PSCommandPath, (Join-Path $PSScriptRoot 'run-windows-gpu-capture-observation.ps1'))) {
         $tokens = $null
@@ -504,6 +505,8 @@ try {
             'gpu_worker_pack::tests::discovery_diagnostics_are_categorical_path_free_and_bounded',
             'gpu_worker_pack::tests::windows_staging_matches_discovery_backends_and_preserves_cuda_descriptor',
             'gpu_worker_pack::tests::windows_staging_rejects_signed_vulkan_pack_without_current_loader',
+            'onnx_worker::tests::vulkan_evidence_',
+            'gpu_worker_pack::manifest::test_support::fixture_store_is_compact_exclusive_and_cleaned_on_failure',
             'windows_gpu_capture::telemetry::tests',
             'windows_gpu_capture::campaign::tests',
             'windows_gpu_probe::tests', 'onnx_worker::tests::gpu_pack_probe',

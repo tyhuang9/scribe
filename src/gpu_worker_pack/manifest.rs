@@ -2195,9 +2195,71 @@ pub(crate) mod test_support {
         (verifier, lease)
     }
 
+    // Keep the signed id/version/digest layout, but avoid adding long test
+    // labels to the native worker and its adjacent DLL's launch paths.
+    pub(crate) struct FixtureStore(PathBuf);
+
+    impl FixtureStore {
+        fn create() -> io::Result<Self> {
+            let nonce = getrandom::u64().map_err(|_| io::Error::other("fixture store nonce"))?;
+            let root = std::env::temp_dir().join(format!("sf-{nonce:016x}"));
+            fs::create_dir(&root)?;
+            Ok(Self(root))
+        }
+
+        pub(crate) fn cleanup(mut self) -> io::Result<()> {
+            let root = std::mem::take(&mut self.0);
+            Self::remove(&root)
+        }
+
+        fn remove(root: &Path) -> io::Result<()> {
+            use std::time::{Duration, Instant};
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match fs::remove_dir_all(root) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(error)
+                        if cfg!(windows)
+                            && (error.kind() == io::ErrorKind::PermissionDenied
+                                || error.raw_os_error() == Some(32))
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(25))
+                    }
+                    result => return result,
+                }
+            }
+        }
+    }
+
+    impl Drop for FixtureStore {
+        fn drop(&mut self) {
+            // A failed copy, probe or assertion must also retire its scratch tree.
+            if !self.0.as_os_str().is_empty() && Self::remove(&self.0).is_err() {
+                eprintln!("could not clean up disposable worker fixture store");
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_store_is_compact_exclusive_and_cleaned_on_failure() {
+        let first = FixtureStore::create().unwrap();
+        let second = FixtureStore::create().unwrap();
+        assert_ne!(first.0, second.0);
+        let interrupted = first.0.clone();
+        assert!(interrupted.file_name().unwrap().len() <= 20);
+        fs::write(interrupted.join("partial"), b"partial").unwrap();
+        drop(first);
+        assert!(!interrupted.try_exists().unwrap());
+        assert!(second.0.is_dir());
+        let completed = second.0.clone();
+        second.cleanup().unwrap();
+        assert!(!completed.try_exists().unwrap());
+    }
+
     pub(crate) fn lease_existing_fixture(
         source: &Path,
-    ) -> Result<(PathBuf, VerifiedPackLease), PackVerificationError> {
+    ) -> Result<(FixtureStore, VerifiedPackLease), PackVerificationError> {
         let key_pair =
             Ed25519KeyPair::from_seed_unchecked(&TEST_SEED).expect("fixture Ed25519 seed is valid");
         let trust = Box::leak(Box::new(FixtureTrustRoot {
@@ -2217,9 +2279,9 @@ pub(crate) mod test_support {
         let manifest_bytes =
             fs::read(source.join(MANIFEST_NAME)).map_err(PackVerificationError::Io)?;
         let manifest: PackManifest = parse_canonical_json(&manifest_bytes, "manifest")?;
-        let owner_root = temp_root("existing-fixture-lease");
-        let store_root = owner_root.join("workers").join("packs");
-        let destination = store_root
+        let owner = FixtureStore::create()?;
+        let destination = owner
+            .0
             .join(descriptor.pack_id.as_str())
             .join(descriptor.pack_version.as_str())
             .join(&descriptor.pack_digest);
@@ -2234,7 +2296,7 @@ pub(crate) mod test_support {
             }
             fs::copy(source.join(relative), destination_file).map_err(PackVerificationError::Io)?;
         }
-        let canonical_store = fs::canonicalize(&store_root).map_err(PackVerificationError::Io)?;
+        let canonical_store = fs::canonicalize(&owner.0).map_err(PackVerificationError::Io)?;
         let pinned = PinnedPackRoot::open(
             &canonical_store,
             [&descriptor.pack_id, &descriptor.pack_version],
@@ -2242,7 +2304,7 @@ pub(crate) mod test_support {
         )?;
         let mut lease = verifier.verify_pinned(pinned)?;
         lease.test_reverification_trust = Some(trust);
-        Ok((owner_root, lease))
+        Ok((owner, lease))
     }
 }
 

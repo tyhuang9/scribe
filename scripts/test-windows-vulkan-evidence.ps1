@@ -125,7 +125,11 @@ try {
 finally {
     if (Test-Path -LiteralPath $topologyRoot) { Remove-Item -LiteralPath $topologyRoot -Recurse -Force }
 }
-$publicationRoot = Join-Path ([IO.Path]::GetTempPath()) ("scribe-evidence-publication-$([guid]::NewGuid().ToString('N'))")
+# Membership checks enumerate the parent too. Keep both levels isolated from
+# unrelated files in the host's shared temporary directory.
+$publicationParent = Join-Path ([IO.Path]::GetTempPath()) ("scribe-ev-$([guid]::NewGuid().ToString('N'))")
+$publicationRoot = Join-Path $publicationParent 'reports'
+New-Item -ItemType Directory -Path $publicationParent | Out-Null
 try {
     New-Item -ItemType Directory -Path $publicationRoot | Out-Null
     $finalLeaf = 'windows-vulkan-fixture-evidence.json'
@@ -287,7 +291,7 @@ try {
         model_load_ms = $null
     }
     $validReport = [ordered]@{
-        schema_version = 1
+        schema_version = 2
         fixture_only = $true
         untrusted = $true
         auto_eligible = $false
@@ -419,10 +423,19 @@ try {
         throw 'Consumer verifier did not return the exact validated immutable evidence representation.'
     }
 
+    $oldReport = $expectedJson.Replace('"schema_version":2', '"schema_version":1')
+    if ($oldReport -ceq $expectedJson) { throw 'Could not construct the legacy report.' }
+    $oldFailure = $null
+    try { Assert-ScribeEvidenceReportJson $oldReport }
+    catch { $oldFailure = $_.Exception.GetBaseException().Message }
+    if ($oldFailure -cne 'Pending evidence report violates the fixture-only metadata contract.') {
+        throw 'A report using legacy punctuation-insensitive parity was accepted.'
+    }
+
     $strictSchemaCases = [ordered]@{
         comment = "/* fixture comment */$expectedJson"
         'trailing-comma' = $expectedJson.Substring(0, $expectedJson.Length - 1) + ',}'
-        'duplicate-key' = '{"schema_version":1,' + $expectedJson.Substring(1)
+        'duplicate-key' = '{"schema_version":2,' + $expectedJson.Substring(1)
         'nested-duplicate-key' = $expectedJson.Replace('"pack":{"id":"fixture",', '"pack":{"id":"fixture","id":"fixture",')
         'string-boolean' = $expectedJson.Replace('"fixture_only":true', '"fixture_only":"true"')
         'string-count' = $expectedJson.Replace('"cold_runs_per_backend":5', '"cold_runs_per_backend":"5"')
@@ -548,6 +561,7 @@ try {
 }
 finally {
     if (Test-Path -LiteralPath $publicationRoot) { Remove-Item -LiteralPath $publicationRoot -Recurse -Force }
+    [IO.Directory]::Delete($publicationParent, $false)
 }
 $runner = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'run-windows-vulkan-evidence.ps1') -Raw
 $runnerTokens = $null

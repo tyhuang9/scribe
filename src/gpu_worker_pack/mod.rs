@@ -1526,6 +1526,7 @@ mod tests {
 
     use super::manifest::PackBackend;
     use super::manifest::VerifiedPackLease;
+    use super::manifest::test_support::FixtureStore;
     use super::{PackDiscoveryDiagnostic, PackDiscoveryIssue};
     use super::{ResolverHelloBindingBridge, VerifiedPackLaunchBinding};
 
@@ -2000,7 +2001,7 @@ mod tests {
         drop(valid);
         std::fs::remove_dir_all(valid_root).unwrap();
         drop(auxiliary);
-        std::fs::remove_dir_all(owner).unwrap();
+        owner.cleanup().unwrap();
         std::fs::remove_dir_all(source_root).unwrap();
     }
 
@@ -2009,11 +2010,7 @@ mod tests {
         fn lease_at_epoch(
             label: &str,
             epoch: u64,
-        ) -> (
-            std::path::PathBuf,
-            std::path::PathBuf,
-            Arc<VerifiedPackLease>,
-        ) {
+        ) -> (std::path::PathBuf, FixtureStore, Arc<VerifiedPackLease>) {
             let source_root = super::manifest::test_support::temp_root(label);
             let source = source_root.join("pack");
             let mut manifest = super::manifest::test_support::base_manifest();
@@ -2063,7 +2060,9 @@ mod tests {
 
         drop(high);
         drop(low);
-        for root in [high_source, high_owner, low_source, low_owner, state_parent] {
+        high_owner.cleanup().unwrap();
+        low_owner.cleanup().unwrap();
+        for root in [high_source, low_source, state_parent] {
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -2129,7 +2128,7 @@ mod tests {
         fn lease_at_epoch(
             label: &str,
             epoch: u64,
-        ) -> (std::path::PathBuf, std::path::PathBuf, VerifiedPackLease) {
+        ) -> (std::path::PathBuf, FixtureStore, VerifiedPackLease) {
             let root = super::manifest::test_support::temp_root(label);
             let source = root.join("pack");
             let mut manifest = super::manifest::test_support::base_manifest();
@@ -2167,7 +2166,9 @@ mod tests {
 
         drop(high);
         drop(low);
-        for root in [high_root, high_owner, low_root, low_owner, state_parent] {
+        high_owner.cleanup().unwrap();
+        low_owner.cleanup().unwrap();
+        for root in [high_root, low_root, state_parent] {
             std::fs::remove_dir_all(root).unwrap();
         }
     }
