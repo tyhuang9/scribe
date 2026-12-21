@@ -23131,7 +23131,24 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn verified_fixture_pack_scif_model_hardware_smoke(spec: FixtureGpuHardwareSmokeSpec) {
+    type FixturePack = (
+        crate::gpu_worker_pack::manifest::test_support::FixtureStore,
+        Arc<VerifiedPackLease>,
+    );
+
+    #[cfg(windows)]
+    fn direct_fixture_pack(pack_root: &Path) -> FixturePack {
+        let (owner, lease) =
+            crate::gpu_worker_pack::manifest::test_support::lease_existing_fixture(pack_root)
+                .expect("fixture pack must verify into an immutable retained lease");
+        (owner, Arc::new(lease))
+    }
+
+    #[cfg(windows)]
+    fn run_fixture_pack_smoke(
+        spec: FixtureGpuHardwareSmokeSpec,
+        prepare: impl FnOnce(&Path) -> FixturePack,
+    ) {
         let required_path = |name: &str| {
             PathBuf::from(
                 std::env::var_os(name)
@@ -23171,10 +23188,8 @@ mod tests {
         exact_file(&wav_path, &wav_sha256);
 
         let lease_owner = {
-            let (lease_owner, lease) =
-                crate::gpu_worker_pack::manifest::test_support::lease_existing_fixture(&pack_root)
-                    .expect("fixture pack must verify into an immutable retained lease");
-            let probe = InferenceWorkerSupervisor::for_pack_probe(Arc::new(lease));
+            let (lease_owner, lease) = prepare(&pack_root);
+            let probe = InferenceWorkerSupervisor::for_pack_probe(Arc::clone(&lease));
             let bindings = probe.verified_pack_bindings().unwrap_or_else(|error| {
                 panic!(
                     "{} pack probe must complete its challenge-bound SCIF Hello: {error:#}",
@@ -23209,6 +23224,8 @@ mod tests {
                     )
                 });
             let target = binding.backend_target();
+            assert!(Arc::ptr_eq(&lease, &binding.verified_pack_lease_arc()));
+            drop(lease);
             assert_eq!(target.backend, spec.backend);
             assert_eq!(target.provider_id.as_str(), spec.provider_id);
             assert_eq!(
@@ -23334,10 +23351,8 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    #[ignore = "requires a clean-built fixture-signed Vulkan pack, pinned GGUF/WAV fixtures, and a compatible physical GPU"]
-    fn verified_vulkan_fixture_pack_scif_model_hardware_smoke() {
-        verified_fixture_pack_scif_model_hardware_smoke(FixtureGpuHardwareSmokeSpec {
+    fn vulkan_fixture_smoke_spec() -> FixtureGpuHardwareSmokeSpec {
+        FixtureGpuHardwareSmokeSpec {
             backend: BackendKind::Vulkan,
             route_provider: WorkerProvider::Vulkan,
             provider_id: "transcribe-cpp-ggml-vulkan",
@@ -23346,6 +23361,34 @@ mod tests {
             environment_prefix: "SCRIBE_GPU_FIXTURE",
             expected_vendor: None,
             expected_device_class: None,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a clean-built fixture-signed Vulkan pack, pinned GGUF/WAV fixtures, and a compatible physical GPU"]
+    fn verified_vulkan_fixture_pack_scif_model_hardware_smoke() {
+        run_fixture_pack_smoke(vulkan_fixture_smoke_spec(), direct_fixture_pack);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "requires a clean-built fixture-signed Vulkan pack, pinned GGUF/WAV fixtures, and a compatible physical GPU"]
+    fn verified_deep_vulkan_fixture_pack_scif_model_hardware_smoke() {
+        use crate::gpu_worker_pack::{
+            manifest::test_support::FixtureStore, prepare_deep_vulkan_fixture,
+        };
+
+        run_fixture_pack_smoke(vulkan_fixture_smoke_spec(), |source| {
+            let owner = FixtureStore::create().unwrap();
+            let mut prepared = prepare_deep_vulkan_fixture(source, &owner);
+            assert!(
+                prepared.diagnostics.is_empty(),
+                "{}",
+                prepared.diagnostic_summary()
+            );
+            assert_eq!(prepared.leases.len(), 1);
+            (owner, prepared.leases.pop().unwrap())
         });
     }
 
@@ -23353,16 +23396,19 @@ mod tests {
     #[test]
     #[ignore = "requires a clean-built fixture-signed CUDA pack, pinned GGUF/WAV fixtures, and a compatible NVIDIA GPU"]
     fn verified_cuda_fixture_pack_scif_model_hardware_smoke() {
-        verified_fixture_pack_scif_model_hardware_smoke(FixtureGpuHardwareSmokeSpec {
-            backend: BackendKind::Cuda,
-            route_provider: WorkerProvider::Cuda,
-            provider_id: "transcribe-cpp-ggml-cuda",
-            pack_id: "scribe-cuda-windows-x64",
-            label: "CUDA",
-            environment_prefix: "SCRIBE_CUDA_FIXTURE",
-            expected_vendor: Some(GpuVendor::Nvidia),
-            expected_device_class: Some(DeviceClass::DiscreteGpu),
-        });
+        run_fixture_pack_smoke(
+            FixtureGpuHardwareSmokeSpec {
+                backend: BackendKind::Cuda,
+                route_provider: WorkerProvider::Cuda,
+                provider_id: "transcribe-cpp-ggml-cuda",
+                pack_id: "scribe-cuda-windows-x64",
+                label: "CUDA",
+                environment_prefix: "SCRIBE_CUDA_FIXTURE",
+                expected_vendor: Some(GpuVendor::Nvidia),
+                expected_device_class: Some(DeviceClass::DiscreteGpu),
+            },
+            direct_fixture_pack,
+        );
     }
 
     #[cfg(windows)]

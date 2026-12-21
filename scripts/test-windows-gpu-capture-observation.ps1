@@ -511,6 +511,7 @@ try {
             'onnx_worker::tests::gpu_pack_execution_',
             'gpu_worker_pack::tests::windows_staging_matches_discovery_backends_and_preserves_cuda_descriptor',
             'gpu_worker_pack::tests::windows_staging_rejects_signed_vulkan_pack_without_current_loader',
+            'gpu_worker_pack::tests::deep_vulkan_fixture_rejects_stale_loader_before_copy_and_cleans_up',
             'onnx_worker::tests::vulkan_evidence_',
             'gpu_worker_pack::manifest::test_support::fixture_store_is_compact_exclusive_and_cleaned_on_failure',
             'windows_gpu_capture::telemetry::tests',
